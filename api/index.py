@@ -12,12 +12,13 @@ Vercel project's environment variables.
 """
 import logging
 import os
+import re
 import sys
 import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from flask import Flask, request
+from flask import Flask, jsonify, request, send_from_directory
 
 log = logging.getLogger("pr-raiser")
 app = Flask(__name__)
@@ -44,8 +45,13 @@ try:
     _warm = [o.strip() for o in os.environ.get("PR_RAISER_WARM_ORGS", "").split(",") if o.strip()]
     if _warm:
         start_discovery_refresher(_warm)
+    import dashboard
 except Exception:
     _init_error = traceback.format_exc()
+
+# The public dashboard: dashboard/index.html plus its assets, and /api/dashboard.
+DASH_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "dashboard")
+_ASSETS = set(os.listdir(DASH_DIR)) if os.path.isdir(DASH_DIR) else set()
 
 
 def _debug_payload(observed_path):
@@ -61,6 +67,7 @@ def _debug_payload(observed_path):
         "observed_path": observed_path,  # what Vercel actually handed Flask
         "env": {name: bool(os.environ.get(name)) for name in sorted(required)},
         "kv_configured": kv.kv_available(),  # /track uses the KV store when True
+        "kv_backend": kv.backend(),          # postgres | upstash | None
         "init_ok": _init_error is None,
         "init_error": _init_error,
     }
@@ -151,7 +158,25 @@ def route(subpath):
                          request.headers.get("X-Slack-Retry-Num"),
                          request.headers.get("X-Slack-Retry-Reason"))
                 return "", 200
-        return slack_request_handler.handle(request)
+        resp = slack_request_handler.handle(request)
+        if getattr(resp, "status_code", 200) < 400:
+            dashboard.note_slack_event()
+        return resp
+
+    if tail.endswith("/api/dashboard"):
+        if _init_error:
+            return {"error": "app failed to initialize"}, 500
+        try:
+            resp = jsonify(dashboard.payload(bolt_app.client))
+        except Exception:
+            log.exception("dashboard payload failed")
+            return {"error": "The dashboard data is unavailable right now. It retries in a few seconds."}, 503
+        resp.headers["Cache-Control"] = "public, max-age=5"
+        return resp
+
+    asset = re.search(r"/assets/([A-Za-z0-9._-]+)$", tail)
+    if asset and asset.group(1) in _ASSETS and asset.group(1) != "index.html":
+        return send_from_directory(DASH_DIR, asset.group(1), max_age=3600)
 
     if tail.endswith("/cron/leaderboard"):
         return _run_leaderboard_cron()
@@ -161,4 +186,8 @@ def route(subpath):
 
     if _init_error:
         return f"<pre>init failed:\n\n{_init_error}</pre>", 500
+    if tail in ("/", "/api/index", "/api/index/") and "index.html" in _ASSETS:
+        resp = send_from_directory(DASH_DIR, "index.html", max_age=0)
+        resp.headers["Cache-Control"] = "no-cache"
+        return resp
     return "PR Raiser is running."

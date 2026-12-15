@@ -133,7 +133,9 @@ Newest first.
 Slack ──▶ /slack/events ──▶ api/index.py (Flask on Vercel)
                                  │
                                  ├─▶ bot.py       compare links, /pr, /track, modal
-                                 ├─▶ kv.py        Upstash Redis REST — watchers, dedup, tallies
+                                 ├─▶ kv.py        Postgres (DATABASE_URL) or Upstash — watchers, dedup, tallies
+                                 ├─▶ events.py    pipeline history (raised, build and deploy stages)
+                                 ├─▶ dashboard.py public dashboard data: names and counts only
                                  └─▶ leaderboard.py  monthly post (Vercel Cron → /cron/leaderboard)
 ```
 

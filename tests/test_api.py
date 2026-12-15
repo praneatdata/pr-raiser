@@ -20,9 +20,10 @@ def client():
 
 @pytest.mark.parametrize("path", ["/", "/api/index/"])
 def test_health(client, path):
+    # The root serves the public dashboard page (the container health check reads it).
     r = client.get(path)
     assert r.status_code == 200
-    assert r.data == b"PR Raiser is running."
+    assert b"<title>PR Raiser</title>" in r.data
 
 
 @pytest.mark.parametrize("path", ["/debug", "/api/index/debug"])
@@ -46,7 +47,7 @@ def test_non_slack_post_does_not_reach_handler(client):
     with patch.object(idx, "slack_request_handler") as h:
         r = client.post("/api/index/", json={"anything": True})
     h.handle.assert_not_called()
-    assert r.data == b"PR Raiser is running."
+    assert r.status_code == 200 and b"/slack/events" not in r.data
 
 
 # --- Slack retry idempotency ----------------------------------------------
@@ -99,3 +100,26 @@ def test_init_error_surfaces_on_slack_events(client):
         r = client.post("/slack/events", json={"type": "event_callback"})
     assert r.status_code == 500
     assert r.get_json()["error"]
+
+
+# --- public dashboard -----------------------------------------------------------
+
+def test_dashboard_api_serves_the_cached_payload(client):
+    with patch.object(idx.dashboard, "payload", return_value={"ranking": {"month": []}}) as p:
+        r = client.get("/api/dashboard")
+    p.assert_called_once()
+    assert r.status_code == 200 and r.get_json() == {"ranking": {"month": []}}
+    assert "max-age=5" in r.headers["Cache-Control"]
+
+
+def test_dashboard_api_failure_is_a_503_not_a_traceback(client):
+    with patch.object(idx.dashboard, "payload", side_effect=RuntimeError("db down")):
+        r = client.get("/api/dashboard")
+    assert r.status_code == 503 and "db down" not in r.get_data(as_text=True)
+
+
+def test_dashboard_assets_are_served_and_nothing_else(client):
+    assert client.get("/assets/app.js").status_code == 200
+    assert client.get("/assets/app.css").status_code == 200
+    r = client.get("/assets/../bot.py")
+    assert b"def build_app" not in r.data

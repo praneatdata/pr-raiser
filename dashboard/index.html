@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PR Raiser</title>
+<meta name="description" content="Pull requests raised from Slack, and how far they've shipped.">
+<meta name="robots" content="noindex">
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="preload" href="/assets/bricolage-grotesque.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="/assets/app.css">
+<script src="/assets/app.js" defer></script>
+</head>
+<body>
+<div class="page">
+  <header class="top">
+    <div class="brand">
+      <h1>PR Raiser</h1>
+      <p class="lede">Pull requests raised from Slack, and how far they've shipped.</p>
+    </div>
+    <div class="pulse" role="status" aria-live="polite">
+      <span class="dot" data-state="unknown" aria-hidden="true"></span>
+      <span class="pulse-text">Connecting to PR Raiser</span>
+      <span class="updated"></span>
+    </div>
+  </header>
+
+  <section class="flow" aria-labelledby="flow-title">
+    <h2 id="flow-title" class="flow-title">Pipeline in the last 30 days</h2>
+    <div class="stages" aria-hidden="false"></div>
+    <div class="channel" aria-hidden="true">
+      <svg viewBox="0 0 1000 120" preserveAspectRatio="none" focusable="false">
+        <defs>
+          <linearGradient id="tide" x1="0" x2="1" y1="0" y2="0">
+            <stop offset="0" stop-color="#9DBBD0"/>
+            <stop offset="0.55" stop-color="#78A7AE"/>
+            <stop offset="1" stop-color="#3F7F76"/>
+          </linearGradient>
+          <clipPath id="reveal"><rect class="reveal" x="0" y="0" width="1000" height="120"/></clipPath>
+        </defs>
+        <g clip-path="url(#reveal)">
+          <path class="band" fill="url(#tide)" d=""/>
+          <path class="leak" d=""/>
+        </g>
+      </svg>
+    </div>
+    <p class="flow-foot"></p>
+  </section>
+
+  <div class="grid">
+    <section class="ranking" aria-labelledby="rank-title">
+      <div class="rank-head">
+        <h2 id="rank-title">Ranking <span class="rank-period"></span></h2>
+        <div class="toggle" role="group" aria-label="Ranking period">
+          <button type="button" data-period="month" aria-pressed="true">This month</button>
+          <button type="button" data-period="all_time" aria-pressed="false">All time</button>
+        </div>
+      </div>
+      <ol class="board" aria-describedby="rank-total"></ol>
+      <p class="board-total" id="rank-total"></p>
+
+      <figure class="history">
+        <figcaption>PRs raised each month</figcaption>
+        <div class="months"></div>
+      </figure>
+    </section>
+
+    <aside class="side">
+      <section class="delivery" aria-labelledby="delivery-title">
+        <h2 id="delivery-title">Delivery</h2>
+        <dl class="metrics"></dl>
+        <figure class="activity">
+          <figcaption>
+            Daily activity
+            <span class="key"><i class="sw raised"></i>Raised</span>
+            <span class="key"><i class="sw deployed"></i>Deployed</span>
+            <span class="key"><i class="sw failed"></i>Failed</span>
+          </figcaption>
+          <svg class="spark" viewBox="0 0 300 64" preserveAspectRatio="none" aria-hidden="true" focusable="false"></svg>
+        </figure>
+      </section>
+
+      <section class="health" aria-labelledby="health-title">
+        <h2 id="health-title">Service health</h2>
+        <ul class="services"></ul>
+      </section>
+
+      <section class="feed" aria-labelledby="feed-title">
+        <h2 id="feed-title">Live feed</h2>
+        <ol class="events"></ol>
+      </section>
+    </aside>
+  </div>
+
+  <footer class="foot"><p class="build"></p><p>Names and counts only. Refreshes every 10 seconds.</p></footer>
+</div>
+</body>
+</html>

@@ -25,6 +25,7 @@ oauth_config:
       - groups:history
       - im:history
       - mpim:history
+      - users:read
 settings:
   event_subscriptions:
     request_url: https://pr-raiser.vmock.fun/slack/events

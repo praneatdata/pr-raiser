@@ -6,8 +6,8 @@
 #
 # Secrets (Settings > Secrets and variables > Actions):
 #   DEPLOY_SSH_KEY, DEPLOY_KNOWN_HOSTS   the gate's key and the box's host key
-#   SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET, KV_REST_API_URL, KV_REST_API_TOKEN, CRON_SECRET, LEADERBOARD_*
-#                                        as in .env.example
+#   SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET, DATABASE_URL, KV_REST_API_URL, KV_REST_API_TOKEN, CRON_SECRET,
+#   LEADERBOARD_*                        as in .env.example
 #   GH_TOKEN, GH_TOKEN_<NAME>            GITHUB_TOKEN and GITHUB_TOKEN_<NAME>: GitHub reserves the GITHUB_ prefix
 #                                        for secret names, so the job renames them back
 # A secret change needs a deploy to reach the box: Actions > deploy > Run workflow.
@@ -27,6 +27,14 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions: { contents: read }
+    services:
+      postgres:   # tests/test_postgres.py: the Postgres store, events, migration, dashboard
+        image: postgres:17-alpine
+        env: { POSTGRES_PASSWORD: test }
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 2s --health-retries 20
+    env:
+      TEST_DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: { persist-credentials: false }
@@ -60,7 +68,7 @@ jobs:
           chmod 600 "$d/key"
           jq -r .DEPLOY_KNOWN_HOSTS <<<"$SECRETS" >"$d/known_hosts"
           jq -r 'to_entries[]
-            | select(.key | test("^(SLACK_BOT_TOKEN|SLACK_SIGNING_SECRET|GH_TOKEN(_[A-Z0-9_]+)?|KV_REST_API_(URL|TOKEN)|UPSTASH_REDIS_REST_(URL|TOKEN)|CRON_SECRET|LEADERBOARD_(CHANNEL|MAINTAINER))$"))
+            | select(.key | test("^(SLACK_BOT_TOKEN|SLACK_SIGNING_SECRET|DATABASE_URL|GH_TOKEN(_[A-Z0-9_]+)?|KV_REST_API_(URL|TOKEN)|UPSTASH_REDIS_REST_(URL|TOKEN)|CRON_SECRET|LEADERBOARD_(CHANNEL|MAINTAINER))$"))
             | "\(.key | sub("^GH_TOKEN"; "GITHUB_TOKEN"))=\(.value)"' <<<"$SECRETS" |
             ssh -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
               -o UserKnownHostsFile="$d/known_hosts" -o ConnectTimeout=20 -o ServerAliveInterval=15 \

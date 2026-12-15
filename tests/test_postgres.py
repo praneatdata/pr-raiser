@@ -1,0 +1,231 @@
+"""The Postgres store (kv.py), pipeline events, the Upstash -> Postgres migration
+and the dashboard payload, against a real Postgres.
+
+Set TEST_DATABASE_URL (CI runs a postgres service); each test gets its own
+throwaway schema. Skipped otherwise.
+"""
+import json
+import os
+import threading
+import uuid
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+
+import pytest
+import requests
+
+import bot
+import dashboard
+import events
+import kv
+import kv_migrate
+
+TEST_DB = os.environ.get("TEST_DATABASE_URL")
+pytestmark = pytest.mark.skipif(not TEST_DB, reason="set TEST_DATABASE_URL to run the Postgres tests")
+
+
+@pytest.fixture(autouse=True)
+def store(_no_org_discovery, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", TEST_DB)
+    monkeypatch.setenv("PR_RAISER_DB_SCHEMA", "t_" + uuid.uuid4().hex[:12])
+    kv._reset_for_tests()
+    dashboard._cache.update(at=0.0, payload=None)
+    dashboard._names.clear()
+    yield
+    try:
+        kv.pg("DROP SCHEMA IF EXISTS {s} CASCADE")
+    finally:
+        kv._reset_for_tests()
+
+
+# --- kv commands ----------------------------------------------------------------------
+
+def test_backend_is_postgres():
+    assert kv.backend() == "postgres" and kv.kv_available()
+
+
+def test_hash_commands():
+    assert kv.hset("h", "a", "1", nx=True) == 1
+    assert kv.hset("h", "a", "2", nx=True) == 0          # HSETNX never clobbers
+    assert kv.hget("h", "a") == "1"
+    assert kv.hset("h", "a", "3") == 0                   # update: not a new field
+    assert kv.hset("h", "b", "") == 1
+    assert kv.hgetall("h") == {"a": "3", "b": ""}
+    assert kv.hset_many("h", {"b": "x", "c": 5}) == 1    # only c is new
+    assert kv.hgetall("h") == {"a": "3", "b": "x", "c": "5"}
+    assert kv.hget("h", "nope") is None and kv.hgetall("missing") == {}
+
+
+def test_hincrby_is_atomic_under_concurrency():
+    def bump():
+        for _ in range(25):
+            kv.hincrby("prlb:total", "U1", 1)
+    threads = [threading.Thread(target=bump) for _ in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert kv.hget("prlb:total", "U1") == "100"
+    assert kv.hincrby("prlb:total", "U1", 5) == 105
+
+
+def test_sadd_claim_has_exactly_one_winner():
+    wins = []
+    threads = [threading.Thread(target=lambda: wins.append(kv.sadd("prnotif:a/b#1", "deployed-uat")))
+               for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert sorted(wins) == [0] * 7 + [1]
+    assert kv.sadd("prnotif:a/b#1", "deployed-uat", "deployed-prod") == 1
+    assert kv.srem("prnotif:a/b#1", "deployed-uat", "nope") == 1
+    assert kv.smembers("prnotif:a/b#1") == ["deployed-prod"]
+
+
+def test_expired_keys_read_as_absent_and_get_purged():
+    kv.sadd("old", "x")
+    kv.hset("oldh", "f", "v")
+    kv.expire("old", 3600)
+    kv.expire("oldh", 3600)
+    kv.pg("UPDATE {s}.kv_expiry SET expires_at = now() - interval '1 second'")
+    assert kv.smembers("old") == [] and kv.hgetall("oldh") == {} and kv.hget("oldh", "f") is None
+    kv.sadd("new", "y")
+    kv.expire("new", 3600)                               # purges the expired keys' rows
+    assert kv.pg("SELECT count(*) FROM {s}.kv_set WHERE key = 'old'", fetch="one")[0] == 0
+    assert kv.pg("SELECT count(*) FROM {s}.kv_hash WHERE key = 'oldh'", fetch="one")[0] == 0
+    assert kv.smembers("new") == ["y"]
+
+
+def test_store_errors_are_request_exceptions(monkeypatch):
+    import psycopg
+
+    def down():
+        raise psycopg.OperationalError("connection refused")
+    with monkeypatch.context() as m:                     # undone before the schema is dropped
+        m.setattr(kv, "_get_pool", down)
+        with pytest.raises(requests.RequestException):
+            kv.hget("h", "a")
+        bot.record_pr_raised("U1")                       # degrades: logs, never raises
+
+
+# --- events ---------------------------------------------------------------------------
+
+def test_events_are_recorded_once():
+    assert events.pr_raised("VMockInc", "Repo", 7, "U1") is True
+    assert events.pr_raised("vmockinc", "repo", 7, "U1") is False
+    assert events.stage_reached("vmockinc", "repo", 7, "deployed-uat") is True
+    assert events.stage_reached("vmockinc", "repo", 7, "deployed-uat") is False
+    assert kv.pg("SELECT count(*) FROM {s}.pr_events", fetch="one")[0] == 2
+
+
+# --- migration ------------------------------------------------------------------------
+
+class FakeUpstash:
+    def __init__(self, data, ttls=None):
+        self.data, self.ttls = data, ttls or {}
+
+    def __call__(self, cmd, timeout=10):
+        op, args = cmd[0], cmd[1:]
+        if op == "SCAN":
+            return ["0", list(self.data)]
+        key = args[0]
+        val = self.data.get(key)
+        if op == "TYPE":
+            return "hash" if isinstance(val, dict) else "set" if isinstance(val, set) else "none"
+        if op == "TTL":
+            return self.ttls.get(key, -1)
+        if op == "HGETALL":
+            return [x for kv_ in val.items() for x in kv_]
+        if op == "SMEMBERS":
+            return sorted(val)
+        raise AssertionError(op)
+
+
+def test_migration_merges_and_runs_once(monkeypatch, capsys):
+    monkeypatch.setenv("KV_REST_API_URL", "https://example.invalid")
+    monkeypatch.setenv("KV_REST_API_TOKEN", "t")
+    # Written to Postgres after the switch, before the migration ran.
+    kv.hincrby("prlb:total", "U1", 2)
+    kv.hset("prwatch:a/b#1", "U1", "")
+    kv.sadd("prlb:posted", "prlb:2026-12")
+    monkeypatch.setattr(kv, "_command", FakeUpstash({
+        "prlb:total": {"U1": "5", "U2": "3"},
+        "prlb:2026-11": {"U1": "1"},
+        "prlb:calls": {"cron_count": "4", "last_cron_at": "2026-11-01T09:30:00+05:30"},
+        "prwatch:a/b#1": {"U1": "run the SSO check", "U3": ""},
+        "prnotif:a/b#1": {"deployed-uat"},
+        "prlb:posted": {"prlb:2026-10", "prlb:2026-11"},
+    }, ttls={"prnotif:a/b#1": 3600}))
+
+    assert kv_migrate.main(["--dry-run"]) == 0
+    assert kv.hget("prlb:total", "U2") is None           # dry run wrote nothing
+
+    assert kv_migrate.main([]) == 0
+    assert kv.hgetall("prlb:total") == {"U1": "7", "U2": "3"}             # counters added
+    assert kv.hget("prlb:calls", "cron_count") == "4"
+    assert kv.hgetall("prwatch:a/b#1") == {"U1": "run the SSO check", "U3": ""}  # note replaces ""
+    assert kv.smembers("prnotif:a/b#1") == ["deployed-uat"]
+    assert sorted(kv.smembers("prlb:posted")) == ["prlb:2026-10", "prlb:2026-11", "prlb:2026-12"]
+    assert kv.pg("SELECT count(*) FROM {s}.kv_expiry WHERE key = 'prnotif:a/b#1'", fetch="one")[0] == 1
+
+    assert kv_migrate.main([]) == 1                      # never adds the counters twice
+    assert kv.hget("prlb:total", "U1") == "7"
+
+
+# --- dashboard ------------------------------------------------------------------------
+
+class FakeSlack:
+    NAMES = {"U08V0KSE092": "Sagnik", "U1": "Asha"}
+
+    def users_info(self, user):
+        if user not in self.NAMES:
+            raise RuntimeError("user_not_found")
+        name = self.NAMES[user]
+        return {"user": {"profile": {"display_name": name,
+                                     "image_72": f"https://avatars.slack-edge.com/{name.lower()}.png"}}}
+
+    def auth_test(self):
+        return {"ok": True}
+
+
+def _event(kind, repo, pr, at, stage="", actor=None):
+    kv.pg("INSERT INTO {s}.pr_events (at, kind, stage, repo, pr, actor) "
+          "VALUES (%(at)s, %(k)s, %(st)s, %(r)s, %(n)s, %(a)s)",
+          {"at": at, "k": kind, "st": stage, "r": repo, "n": pr, "a": actor})
+
+
+def test_dashboard_payload_is_public_safe_and_measures_the_pipeline(monkeypatch):
+    monkeypatch.setattr(dashboard.requests, "get", lambda *a, **k: SimpleNamespace(ok=True))
+    monkeypatch.setattr(dashboard, "_health", {"at": 0.0, "github": None, "slack": None})
+    month = bot.lb_month_key()
+    kv.hincrby(month, "U08V0KSE092", 4)                  # the maintainer is ranked too
+    kv.hincrby(month, "U1", 2)
+    kv.hincrby(month, "U2", 2)
+    t0 = datetime.now(timezone.utc) - timedelta(days=2)
+    secret = "vmockinc/very-secret-repo"
+    _event("raised", secret, 987654, t0, actor="U1")
+    _event("stage", secret, 987654, t0 + timedelta(hours=2), "deployed-prod")
+    _event("stage", "vmockinc/other", 555111, t0, "build-failed")
+    _event("stage", "vmockinc/other", 555111, t0 + timedelta(minutes=30), "deployed-uat")
+
+    p = dashboard.compute(FakeSlack())
+    dump = json.dumps(p)
+    for leaked in ("very-secret-repo", "987654", "555111", "vmockinc", "U08V0KSE092"):
+        assert leaked not in dump, leaked
+
+    ranked = p["ranking"]["month"]
+    assert [r["count"] for r in ranked] == [4, 2, 2]
+    assert ranked[0]["name"] == "Sagnik"
+    assert [r["rank"] for r in ranked] == [1, 2, 2]      # ties share a rank
+    assert any(r["name"] == "Teammate U2" and r["avatar"] is None for r in ranked)
+
+    pl = p["pipeline"]
+    assert pl["available"] and pl["stages"] == {"raised": 1, "uat": 1, "staging": 0, "live": 1, "failed": 1}
+    assert pl["dora"]["lead_time_hours"] == 2.0
+    assert pl["dora"]["restore_hours"] == 0.5
+    assert pl["dora"]["change_failure_rate"] == round(1 / 3, 3)
+    assert len(pl["daily"]) == dashboard.WINDOW_DAYS
+    assert [f["what"] for f in p["feed"]][:1] == ["went live"]
+    assert p["feed"][0]["who"] == "Asha"
+    assert p["health"]["github"]["status"] == "ok" and p["health"]["bot"]["store"] == "postgres"

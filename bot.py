@@ -29,6 +29,7 @@ except ImportError:
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)s  %(message)s")
 log = logging.getLogger("pr-raiser")
 
+import events
 import kv
 from approvers import APPROVERS
 from repo_tokens import TOKEN_ENV_VARS
@@ -612,6 +613,7 @@ def create_pr(p):
                 # The PR is open; a store problem must not report it as failed.
                 log.warning("KV watcher write failed for PR #%s: %s", pr.get("number"), e)
         record_pr_raised(p.get("requester"))
+        events.pr_raised(p["owner"], p["repo"], pr["number"], p.get("requester"))
         return "created", pr
     if r.status_code == 422:                     # usually "a PR already exists"
         existing = find_open_pr(p)
@@ -772,6 +774,10 @@ def handle_build_notification(event, say, logger=None):
                 continue
             body = fetch_pr_body(owner, repo, pr)
             number = pr["number"]
+            # Pipeline history for the dashboard, for every PR the pipeline
+            # reports (watched or not); kept once per PR and stage.
+            for _, slug in statuses:
+                events.stage_reached(owner, repo, number, slug)
             watchers = watcher_notes(body)  # legacy body markers (PRs opened pre-KV)
             kv_on = kv.kv_available()
             if kv_on:  # primary source: the KV store (works without repo write)

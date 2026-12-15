@@ -32,6 +32,12 @@ def _no_org_discovery(monkeypatch):
     monkeypatch.setattr(bot, "_single_commit_title", lambda p: None)
     for name in [n for n in os.environ if n.startswith("GITHUB_TOKEN_")]:
         monkeypatch.delenv(name, raising=False)
+    # Never reach a real store from a developer's .env: tests opt in to Postgres
+    # through TEST_DATABASE_URL (tests/test_postgres.py).
+    for name in ("DATABASE_URL", "PR_RAISER_STORE", "PR_RAISER_DB_SCHEMA",
+                 "KV_REST_API_URL", "KV_REST_API_TOKEN",
+                 "UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
     bot._ORG_DISCOVERY.clear()
     yield
     bot._ORG_DISCOVERY.clear()
