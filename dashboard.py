@@ -26,6 +26,7 @@ import leaderboard
 
 CACHE_SECONDS = 10
 NAME_TTL = 6 * 3600           # Slack display names and avatars
+ANON_TTL = 300                # a failed lookup (no users:read yet, Slack down) is retried soon
 HEALTH_TTL = 30 * 60          # GitHub token and Slack auth checks
 WINDOW_DAYS = 30              # pipeline metrics window
 STARTED_AT = datetime.now(timezone.utc)
@@ -63,10 +64,9 @@ def _lookup(client, uid):
         name = (prof.get("display_name") or prof.get("real_name")
                 or user.get("real_name") or user.get("name"))
         return NAME_TTL, {"name": name or _anon(uid)["name"], "avatar": prof.get("image_72")}
-    except Exception as e:   # missing_scope until users:read is granted, or Slack down
-        err = getattr(getattr(e, "response", None), "data", {}) or {}
-        ttl = NAME_TTL if err.get("error") == "missing_scope" else 600
-        return ttl, _anon(uid)
+    except Exception:   # missing_scope until users:read is granted, or Slack down
+        # Short-lived, so a newly granted scope shows names within minutes.
+        return ANON_TTL, _anon(uid)
 
 
 def people(client, uids):

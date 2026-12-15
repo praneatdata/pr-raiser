@@ -28,3 +28,23 @@ def test_dashboard_without_a_store_still_ranks_the_history(monkeypatch):
     assert p["ranking"]["all_time"] and p["ranking"]["all_time_total"] > 0
     assert all(r["name"].startswith("Teammate ") for r in p["ranking"]["all_time"])
     assert "U08V0KSE092" not in json.dumps(p)
+
+
+def test_a_failed_name_lookup_is_retried_within_minutes(monkeypatch):
+    class NoScope:
+        def users_info(self, user):
+            raise RuntimeError("missing_scope")
+
+    class Granted:
+        def users_info(self, user):
+            return {"user": {"profile": {"display_name": "Asha", "image_72": "https://avatars.slack-edge.com/a.png"}}}
+
+    dashboard._names.clear()
+    clock = [1000.0]
+    monkeypatch.setattr(dashboard.time, "monotonic", lambda: clock[0])
+    assert dashboard.people(NoScope(), ["U1"])["U1"]["name"] == "Teammate U1"
+    assert dashboard.people(Granted(), ["U1"])["U1"]["name"] == "Teammate U1"   # still cached
+    clock[0] += dashboard.ANON_TTL + 1
+    assert dashboard.people(Granted(), ["U1"])["U1"] == {"name": "Asha", "avatar": "https://avatars.slack-edge.com/a.png"}
+    clock[0] += dashboard.ANON_TTL + 1
+    assert dashboard.people(NoScope(), ["U1"])["U1"]["name"] == "Asha"          # a real name lasts hours
