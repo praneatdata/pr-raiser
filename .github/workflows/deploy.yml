@@ -1,0 +1,77 @@
+# Tests on every push and pull request; a push to main (or a manual run on main) then deploys to the vmock box,
+# https://pr-raiser.vmock.fun, next to Vercel's own deploy of the same push.
+#
+# The box builds this commit itself from this repo. The job only sends the app's env, made from this repo's Actions
+# secrets, over one SSH connection whose key can run nothing but the box's pr-raiser-ci-gate.
+#
+# Secrets (Settings > Secrets and variables > Actions):
+#   DEPLOY_SSH_KEY, DEPLOY_KNOWN_HOSTS   the gate's key and the box's host key
+#   SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET, KV_REST_API_URL, KV_REST_API_TOKEN, CRON_SECRET, LEADERBOARD_*
+#                                        as in .env.example
+#   GH_TOKEN, GH_TOKEN_<NAME>            GITHUB_TOKEN and GITHUB_TOKEN_<NAME>: GitHub reserves the GITHUB_ prefix
+#                                        for secret names, so the job renames them back
+# A secret change needs a deploy to reach the box: Actions > deploy > Run workflow.
+name: deploy
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions: {}
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: { contents: read }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - name: pytest
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q -r requirements-dev.txt
+          "$RUNNER_TEMP/venv/bin/pytest" -q
+
+  deploy:
+    needs: test
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {}
+    concurrency: { group: deploy-box, cancel-in-progress: false }
+    steps:
+      - name: send the env and deploy this commit (one SSH connection to the forced-command gate)
+        env:
+          SECRETS: ${{ toJSON(secrets) }}
+          SHA: ${{ github.sha }}
+        run: |
+          for k in DEPLOY_SSH_KEY DEPLOY_KNOWN_HOSTS SLACK_BOT_TOKEN SLACK_SIGNING_SECRET GH_TOKEN; do
+            if ! jq -e --arg k "$k" '(.[$k] // "") != ""' <<<"$SECRETS" >/dev/null; then
+              echo "::error::Actions secret $k is missing"; exit 1
+            fi
+          done
+          d=$(mktemp -d)
+          trap 'rm -rf "$d"' EXIT
+          jq -r .DEPLOY_SSH_KEY <<<"$SECRETS" >"$d/key"
+          chmod 600 "$d/key"
+          jq -r .DEPLOY_KNOWN_HOSTS <<<"$SECRETS" >"$d/known_hosts"
+          jq -r 'to_entries[]
+            | select(.key | test("^(SLACK_BOT_TOKEN|SLACK_SIGNING_SECRET|GH_TOKEN(_[A-Z0-9_]+)?|KV_REST_API_(URL|TOKEN)|UPSTASH_REDIS_REST_(URL|TOKEN)|CRON_SECRET|LEADERBOARD_(CHANNEL|MAINTAINER))$"))
+            | "\(.key | sub("^GH_TOKEN"; "GITHUB_TOKEN"))=\(.value)"' <<<"$SECRETS" |
+            ssh -i "$d/key" -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes \
+              -o UserKnownHostsFile="$d/known_hosts" -o ConnectTimeout=20 -o ServerAliveInterval=15 \
+              -o ServerAliveCountMax=8 root@139.84.170.189 deploy "$SHA"
+      - name: check https://pr-raiser.vmock.fun answers
+        run: |
+          for _ in $(seq 1 24); do
+            if [ "$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 https://pr-raiser.vmock.fun/)" = 200 ]; then
+              echo "up"; exit 0
+            fi
+            sleep 5
+          done
+          echo "::error::https://pr-raiser.vmock.fun/ is not answering 200"
+          exit 1

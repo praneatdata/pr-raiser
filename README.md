@@ -189,6 +189,13 @@ hidden markers into the PR body, which requires push access to that repo.
 **Vercel (production).** `vercel.json` rewrites every path to `api/index.py` and
 registers the monthly cron. Env-var changes require a redeploy to take effect.
 
+**vmock box (https://pr-raiser.vmock.fun).** `.github/workflows/deploy.yml` runs the
+tests on every push and pull request; a push to `main` then deploys to the box, which
+builds that commit itself and runs `api/index.py` under gunicorn. Its env comes from this
+repo's Actions secrets, named as in `.env.example` except `GITHUB_TOKEN*`, stored as
+`GH_TOKEN*` because GitHub reserves the `GITHUB_` prefix. After changing a secret, run
+the workflow again (Actions → deploy → Run workflow).
+
 **Local / Docker (Socket Mode).**
 
 ```sh
