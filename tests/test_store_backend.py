@@ -53,10 +53,13 @@ def test_a_failed_name_lookup_is_retried_within_minutes(monkeypatch):
 def test_only_an_uploaded_photo_is_used_as_avatar():
     class Slack:
         def users_info(self, user):
-            custom = user == "U1"
-            return {"user": {"profile": {"display_name": user, "is_custom_image": custom,
+            if user == "U1":       # an uploaded photo
+                return {"user": {"profile": {"display_name": user,
+                                             "image_72": "https://avatars.slack-edge.com/2026/u1_72.jpg"}}}
+            return {"user": {"profile": {"display_name": user,   # Slack's default, no flag sent
                                          "image_72": f"https://secure.gravatar.com/avatar/{user}?d=x"}}}
 
     dashboard._names.clear()
     who = dashboard.people(Slack(), ["U1", "U2"])
-    assert who["U1"]["avatar"] and who["U2"]["avatar"] is None
+    assert who["U1"]["avatar"] == "https://avatars.slack-edge.com/2026/u1_72.jpg"
+    assert who["U2"]["avatar"] is None
