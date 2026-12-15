@@ -1,6 +1,6 @@
 display_information:
   name: PR Raiser
-  description: Opens a GitHub PR from a compare link shared in Slack.
+  description: Opens a GitHub PR from a compare link shared in Slack. Built by https://github.com/praneatdata
 features:
   bot_user:
     display_name: pr-raiser
