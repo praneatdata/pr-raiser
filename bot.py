@@ -11,6 +11,9 @@ import os
 import re
 import ssl
 import logging
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import requests
@@ -85,36 +88,74 @@ def _list_org_repos_with(owner, token_env):
         if not r.ok or not isinstance(r.json(), list) or not r.json():
             break
         names += [x["name"] for x in r.json()]
+        if len(r.json()) < 100:
+            break      # a short page is the last one: skip the empty request after it
         page += 1
     return names
 
 
-# Per-owner discovery cache (warm process): owner -> {"repos": [...], "tokens": {repo: env}}
+# Per-owner discovery cache (warm process):
+#   owner -> {"repos": [...], "tokens": {repo: env}, "at": time.monotonic() of the listing}
 _ORG_DISCOVERY = {}
+# A repo missing from the cache (created, or shared with a token, after the last
+# listing) re-lists its org, but at most this often.
+REDISCOVER_AFTER = 300
 
 
-def _discover_org(owner):
+def _discover_org(owner, max_age=None):
     """List `owner` with every configured token and remember the union of repos
     plus which token can see each.
 
     No single token sees the whole org (the accounts have different repo access),
     so a build message's repo can't be resolved — and its PR can't be read — from
     one token's listing alone.
+
+    The cached listing is reused while younger than max_age seconds (None: any
+    age). Each token's listing is 1-3 sequential GitHub pages of about a second,
+    so the tokens are listed in parallel.
     """
     key = owner.lower()
-    if key in _ORG_DISCOVERY:
-        return _ORG_DISCOVERY[key]
+    hit = _ORG_DISCOVERY.get(key)
+    if hit and (max_age is None or time.monotonic() - hit.get("at", 0) < max_age):
+        return hit
+    envs = token_env_names()
+    with ThreadPoolExecutor(max_workers=max(1, len(envs))) as pool:
+        listings = list(pool.map(lambda env: _list_org_repos_with(owner, env), envs))
     repos, tokens = [], {}
-    for env in token_env_names():
-        for name in _list_org_repos_with(owner, env):
+    for env, names in zip(envs, listings):
+        for name in names:
             low = name.lower()
             if low not in tokens:      # first token wins → GITHUB_TOKEN preferred
                 tokens[low] = env
                 repos.append(name)
-    _ORG_DISCOVERY[key] = {"repos": repos, "tokens": tokens}
-    log.info("org %s: discovered %d repos across %d token(s)",
-             owner, len(repos), len(token_env_names()))
+    if hit and hit["repos"] and not repos:
+        # Every listing came back empty (GitHub or network down): keep what we had.
+        log.warning("org %s: re-listing found nothing; keeping the previous %d repos",
+                    owner, len(hit["repos"]))
+        hit["at"] = time.monotonic()
+        return hit
+    _ORG_DISCOVERY[key] = {"repos": repos, "tokens": tokens, "at": time.monotonic()}
+    log.info("org %s: discovered %d repos across %d token(s)", owner, len(repos), len(envs))
     return _ORG_DISCOVERY[key]
+
+
+def start_discovery_refresher(owners, every=1200):
+    """Keep org discovery warm in a long-lived process (the self-hosted server;
+    not Vercel, which freezes between requests): list each owner now, then again
+    every `every` seconds, so no Slack request waits for a listing and new repos
+    appear without a restart."""
+    def loop():
+        while True:
+            for owner in owners:
+                try:
+                    _discover_org(owner, max_age=0)
+                except Exception:
+                    log.exception("org discovery refresh for %s failed", owner)
+            time.sleep(every)
+
+    t = threading.Thread(target=loop, name="org-discovery", daemon=True)
+    t.start()
+    return t
 
 
 def gh_headers(p):
@@ -131,6 +172,8 @@ def gh_headers(p):
         log.warning("Env var %s from repo_tokens.py is not set; trying discovery", env_name)
     if not token and owner and repo:
         found = _discover_org(owner)["tokens"].get(repo.lower())
+        if not found:
+            found = _discover_org(owner, max_age=REDISCOVER_AFTER)["tokens"].get(repo.lower())
         token = os.environ.get(found) if found else None
     return _auth_headers(token or os.environ["GITHUB_TOKEN"])
 

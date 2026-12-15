@@ -30,10 +30,20 @@ try:
     # module-level `handler` as a BaseHTTPRequestHandler class.
     from slack_bolt.adapter.flask import SlackRequestHandler
 
-    from bot import build_app
+    from bot import build_app, start_discovery_refresher
 
-    bolt_app = build_app(process_before_response=True, token_verification=False)
+    # Serverless (Vercel) must finish the work before replying, or the process is
+    # frozen mid-way. A long-lived server sets PR_RAISER_ACK_FIRST=1: Slack gets its
+    # reply as soon as a handler calls ack(), within its 3 s deadline, and the work
+    # carries on in Bolt's thread pool.
+    ack_first = os.environ.get("PR_RAISER_ACK_FIRST") == "1"
+    bolt_app = build_app(process_before_response=not ack_first, token_verification=False)
     slack_request_handler = SlackRequestHandler(bolt_app)
+    # Long-lived server only: comma-separated orgs whose repo/token discovery is
+    # listed at startup and kept fresh, so no request waits for it.
+    _warm = [o.strip() for o in os.environ.get("PR_RAISER_WARM_ORGS", "").split(",") if o.strip()]
+    if _warm:
+        start_discovery_refresher(_warm)
 except Exception:
     _init_error = traceback.format_exc()
 
