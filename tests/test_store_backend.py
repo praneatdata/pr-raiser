@@ -48,3 +48,15 @@ def test_a_failed_name_lookup_is_retried_within_minutes(monkeypatch):
     assert dashboard.people(Granted(), ["U1"])["U1"] == {"name": "Asha", "avatar": "https://avatars.slack-edge.com/a.png"}
     clock[0] += dashboard.ANON_TTL + 1
     assert dashboard.people(NoScope(), ["U1"])["U1"]["name"] == "Asha"          # a real name lasts hours
+
+
+def test_only_an_uploaded_photo_is_used_as_avatar():
+    class Slack:
+        def users_info(self, user):
+            custom = user == "U1"
+            return {"user": {"profile": {"display_name": user, "is_custom_image": custom,
+                                         "image_72": f"https://secure.gravatar.com/avatar/{user}?d=x"}}}
+
+    dashboard._names.clear()
+    who = dashboard.people(Slack(), ["U1", "U2"])
+    assert who["U1"]["avatar"] and who["U2"]["avatar"] is None

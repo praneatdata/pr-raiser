@@ -63,7 +63,10 @@ def _lookup(client, uid):
         prof = user.get("profile") or {}
         name = (prof.get("display_name") or prof.get("real_name")
                 or user.get("real_name") or user.get("name"))
-        return NAME_TTL, {"name": name or _anon(uid)["name"], "avatar": prof.get("image_72")}
+        # Only a photo the person uploaded: Slack's default avatar is a Gravatar URL that
+        # redirects to WordPress's CDN, which the page's CSP blocks; initials stand in.
+        avatar = prof.get("image_72") if prof.get("is_custom_image", True) else None
+        return NAME_TTL, {"name": name or _anon(uid)["name"], "avatar": avatar}
     except Exception:   # missing_scope until users:read is granted, or Slack down
         # Short-lived, so a newly granted scope shows names within minutes.
         return ANON_TTL, _anon(uid)
