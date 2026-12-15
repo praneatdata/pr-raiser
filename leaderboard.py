@@ -25,9 +25,6 @@ import bot
 import kv
 
 CHANNEL = os.environ.get("LEADERBOARD_CHANNEL", "C0BHZSMFZB4")
-# Counted in the totals, but kept out of the ranking — the bot's own author,
-# whose tally is inflated by testing.
-MAINTAINER = os.environ.get("LEADERBOARD_MAINTAINER", "U08V0KSE092")
 POSTED_KEY = "prlb:posted"
 # Who last called the cron endpoint. Vercel skipped the 1 September invocation
 # and the only evidence was its log UI, which is awkward to query after the
@@ -133,24 +130,17 @@ def build_message(month_key, label):
     if not month:
         return None
 
-    ranked = [(u, n) for u, n in month.items() if u != MAINTAINER]
+    # Everyone is ranked, the bot's maintainer included.
     rows = [
         f"{MEDALS[i] if i < 3 else f'`{i + 1}.`'}  <@{u}> — *{n}* PR{'s' if n != 1 else ''}"
-        for i, (u, n) in enumerate(ranked)
+        for i, (u, n) in enumerate(month.items())
     ]
-    lines = [f":trophy: *{label} — PR Raiser leaderboard*"]
-    if rows:
-        lines.append("Hats off to everyone who shipped this month :raised_hands:\n")
-        lines += rows
-    else:
-        lines.append("_No ranked PRs this month._")
+    lines = [f":trophy: *{label} — PR Raiser leaderboard*",
+             "Hats off to everyone who shipped this month :raised_hands:\n", *rows]
 
     month_total, all_time = sum(month.values()), sum(totals.values())
     lines.append(f"\n:bar_chart: *{month_total}* PR{'s' if month_total != 1 else ''} "
                  f"raised in {label.split()[0]}  ·  *{all_time}* all-time")
-    if MAINTAINER in month:
-        lines.append(f"_(plus *{month[MAINTAINER]}* from <@{MAINTAINER}>, "
-                     "who stays out of the running.)_")
     lines.append("\n_Paste a compare link in this channel or use `/pr` to raise one — "
                  "several links in one message all count._")
     return "\n".join(lines)

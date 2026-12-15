@@ -178,7 +178,7 @@ Slack ──▶ /slack/events ──▶ api/index.py (Flask on Vercel)
    | `GITHUB_TOKEN_*` | extra accounts' tokens for repos the default can't reach |
    | `KV_REST_API_URL` / `KV_REST_API_TOKEN` | `/track` + leaderboard (or the `UPSTASH_REDIS_REST_*` pair) |
    | `CRON_SECRET` | authenticates the leaderboard cron endpoint |
-   | `LEADERBOARD_CHANNEL`, `LEADERBOARD_MAINTAINER` | optional leaderboard overrides |
+   | `LEADERBOARD_CHANNEL` | optional leaderboard channel override |
 
 3. Add approvers in [approvers.py](approvers.py) if you want automatic review
    pings per repo.

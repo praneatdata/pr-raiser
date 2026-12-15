@@ -93,16 +93,16 @@ def test_message_ranks_and_totals():
     assert "*28* PRs raised in October" in msg and f"*{all_time}* all-time" in msg
 
 
-def test_maintainer_is_counted_but_not_ranked():
+def test_everyone_is_ranked_the_maintainer_too():
     fake = FakeKV()
-    M = leaderboard.MAINTAINER
+    M = "U08V0KSE092"                                    # the bot's maintainer, once left out
     _seed(fake, {M: 5, "U1": 3}, {M: 40, "U1": 3})
     with fake.patched():
         msg = leaderboard.build_message(MONTH, LABEL)
-    assert f":first_place_medal:  <@U1>" in msg          # maintainer not on the podium
-    assert f":second_place_medal:" not in msg            # and not ranked at all
-    assert f"plus *5* from <@{M}>" in msg                # but acknowledged
-    assert "*8* PRs raised in October" in msg             # and included in the totals
+    assert f":first_place_medal:  <@{M}> — *5* PRs" in msg
+    assert ":second_place_medal:  <@U1> — *3* PRs" in msg
+    assert "out of the running" not in msg
+    assert "*8* PRs raised in October" in msg
 
 
 def test_singular_pr_wording():
