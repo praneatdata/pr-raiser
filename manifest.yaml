@@ -7,12 +7,12 @@ features:
     always_online: true
   slash_commands:
     - command: /pr
-      url: https://pr-raiser.vercel.app/slack/events
+      url: https://pr-raiser.vmock.fun/slack/events
       description: Open a PR from base/head without a compare link
       usage_hint: owner/repo base head [| title | body | deploy message]  ·  or blank for a form
       should_escape: true
     - command: /track
-      url: https://pr-raiser.vercel.app/slack/events
+      url: https://pr-raiser.vmock.fun/slack/events
       description: Get tagged in #code-builds as a PR builds & deploys
       usage_hint: <pull-request link> [@teammates] [| message]
       should_escape: true
@@ -27,7 +27,7 @@ oauth_config:
       - mpim:history
 settings:
   event_subscriptions:
-    request_url: https://pr-raiser.vercel.app/slack/events
+    request_url: https://pr-raiser.vmock.fun/slack/events
     bot_events:
       - message.channels
       - message.groups
@@ -35,8 +35,8 @@ settings:
       - message.mpim
   interactivity:
     is_enabled: true
-    request_url: https://pr-raiser.vercel.app/slack/events
-    message_menu_options_url: https://pr-raiser.vercel.app/slack/events
+    request_url: https://pr-raiser.vmock.fun/slack/events
+    message_menu_options_url: https://pr-raiser.vmock.fun/slack/events
   socket_mode_enabled: false
   org_deploy_enabled: false
   token_rotation_enabled: false
