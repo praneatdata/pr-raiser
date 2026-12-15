@@ -156,7 +156,9 @@ def test_migration_merges_and_runs_once(monkeypatch, capsys):
         "prwatch:a/b#1": {"U1": "run the SSO check", "U3": ""},
         "prnotif:a/b#1": {"deployed-uat"},
         "prlb:posted": {"prlb:2026-10", "prlb:2026-11"},
+        "tt:session:abc": {"another": "app"},            # shares the Upstash db: never copied
     }, ttls={"prnotif:a/b#1": 3600}))
+    monkeypatch.setattr(kv_migrate, "_pipeline", lambda cmds: [kv._command(c) for c in cmds])
 
     assert kv_migrate.main(["--dry-run"]) == 0
     assert kv.hget("prlb:total", "U2") is None           # dry run wrote nothing
@@ -169,6 +171,7 @@ def test_migration_merges_and_runs_once(monkeypatch, capsys):
     assert sorted(kv.smembers("prlb:posted")) == ["prlb:2026-10", "prlb:2026-11", "prlb:2026-12"]
     assert kv.pg("SELECT count(*) FROM {s}.kv_expiry WHERE key = 'prnotif:a/b#1'", fetch="one")[0] == 1
 
+    assert kv.hgetall("tt:session:abc") == {}
     assert kv_migrate.main([]) == 1                      # never adds the counters twice
     assert kv.hget("prlb:total", "U1") == "7"
 

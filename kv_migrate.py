@@ -12,6 +12,8 @@ between is lost:
   - watcher hashes (prwatch:*) keep the Postgres value, except that a note
     replaces an empty one; other hash fields keep the Postgres value;
   - sets are unioned; a TTL is carried over (the later expiry wins).
+Only pr-raiser's own keys move (prwatch:, prnotif:, prlb:): the Upstash database
+is shared with another app, whose keys are left alone.
 Everything is written in one transaction, then a marker (hash pr-raiser:meta,
 field kv_migrated_at) stops a second run from adding the counters again; --force
 skips that check. Upstash is only read, so it stays as a backup.
@@ -21,11 +23,14 @@ import sys
 from collections import Counter
 from datetime import datetime, timezone
 
+import requests
+
 import kv
 
 META_KEY = "pr-raiser:meta"
 MARKER = "kv_migrated_at"
 COUNTER_KEY = re.compile(r"^prlb:(\d{4}-\d{2}|total)$")
+OWN_KEY = re.compile(r"^(prwatch|prnotif|prlb):")
 
 
 def _upstash_keys():
@@ -37,21 +42,49 @@ def _upstash_keys():
             return sorted(set(keys))
 
 
-def read_upstash():
-    """[(key, type, ttl_seconds_or_None, data)] for every key in Upstash."""
+def _pipeline(cmds, timeout=60):
+    """Run many commands in one Upstash REST request (its /pipeline endpoint):
+    thousands of keys at three commands each would take minutes one by one."""
+    url, token = kv._config()
+    r = requests.post(url.rstrip("/") + "/pipeline", headers={"Authorization": f"Bearer {token}"},
+                      json=[[str(c) for c in cmd] for cmd in cmds], timeout=timeout)
+    r.raise_for_status()
     out = []
-    for key in _upstash_keys():
-        kind = kv._command(["TYPE", key])
-        ttl = kv._command(["TTL", key])
+    for item in r.json():
+        if "error" in item:
+            raise RuntimeError(f"upstash: {item['error']}")
+        out.append(item.get("result"))
+    return out
+
+
+def _batched(cmds, size=300):
+    out = []
+    for i in range(0, len(cmds), size):
+        out += _pipeline(cmds[i:i + size])
+    return out
+
+
+def read_upstash():
+    """[(key, type, ttl_seconds_or_None, data)] for every pr-raiser key in Upstash."""
+    keys = [k for k in _upstash_keys() if OWN_KEY.match(k)]
+    meta = _batched([cmd for k in keys for cmd in (["TYPE", k], ["TTL", k])])
+    kinds = dict(zip(keys, meta[0::2]))
+    ttls = dict(zip(keys, meta[1::2]))
+    reads = [k for k in keys if kinds[k] in ("hash", "set")]
+    data = dict(zip(reads, _batched([["HGETALL", k] if kinds[k] == "hash" else ["SMEMBERS", k]
+                                     for k in reads])))
+    out = []
+    for key in keys:
+        kind, ttl, raw = kinds[key], ttls[key], data.get(key)
         ttl = int(ttl) if ttl is not None and int(ttl) > 0 else None
         if kind == "hash":
-            res = kv._command(["HGETALL", key]) or []
-            data = {res[i]: res[i + 1] for i in range(0, len(res) - 1, 2)}
+            raw = raw or []
+            value = {raw[i]: raw[i + 1] for i in range(0, len(raw) - 1, 2)}
         elif kind == "set":
-            data = list(kv._command(["SMEMBERS", key]) or [])
+            value = list(raw or [])
         else:
-            data = None
-        out.append((key, kind, ttl, data))
+            value = None
+        out.append((key, kind, ttl, value))
     return out
 
 
