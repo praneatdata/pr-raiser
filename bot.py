@@ -491,8 +491,11 @@ def find_pr_for_commit(owner, repo, sha, branch=None):
     if not isinstance(prs, list) or not prs:
         return None
     if branch:
-        prs = [pr for pr in prs
-               if ((pr.get("base") or {}).get("ref") or "").lower() == branch.lower()]
+        # A few pipelines build another branch than their name says. There, the PR that
+        # was merged as this very commit is the one.
+        base = lambda pr: ((pr.get("base") or {}).get("ref") or "").lower()
+        prs = [pr for pr in prs if base(pr) == branch.lower() or
+               (base(pr) not in _BRANCH_TOKENS and _pr_rank_for_commit(pr, sha) == 0)]
         if not prs:
             return None
     return min(prs, key=lambda pr: _pr_rank_for_commit(pr, sha))
@@ -734,9 +737,8 @@ def _pipeline_branch(event):
     name = _pipeline_name(event)
     if not name:
         return None
-    parts = [p for p in re.split(r"[-_]", name.lower()) if p]
-    if parts and parts[-1] == "pipeline":
-        parts.pop()
+    # CloudFormation ends most names with an id: ...-<repo>-<branch>-Pipeline-1A2B3C4D.
+    parts = [p for p in re.split(r"[-_]", re.sub(r"-pipeline(-[a-z0-9]+)?$", "", name.lower())) if p]
     return parts[-1] if parts and parts[-1] in _BRANCH_TOKENS else None
 
 
@@ -827,6 +829,7 @@ def handle_build_notification(event, say, logger=None):
     if not statuses:
         return  # nothing terminal to report yet (still building)
     branch = _pipeline_branch(event)  # only tag PRs targeting the branch deployed
+    _tag_carried(event, statuses, branch, say)
     try:
         for owner, repo, sha in _build_pr_candidates(event):
             pr = find_pr_for_commit(owner, repo, sha, branch)
@@ -836,6 +839,22 @@ def handle_build_notification(event, say, logger=None):
             return
     except requests.RequestException as e:
         (logger or log).warning("build-notif failed: %s", e)
+
+
+def _tag_carried(event, statuses, branch, say):
+    """Tag the followers of PRs that got somewhere with a later merge's build, because it
+    took over the pipeline before their own was through."""
+    for headline, slug in statuses:
+        if not slug.startswith("deployed-"):
+            continue
+        for path, sha in cards.carried(event, slug[len("deployed-"):]):
+            owner, repo = path.split("/")
+            try:
+                pr = find_pr_for_commit(owner, repo, sha, branch)
+                if pr:
+                    tag_pr(owner, repo, pr, [(headline, slug)], say, event.get("ts"))
+            except Exception as e:       # the build's own PR comes next, whatever happens here
+                log.warning("build-notif: %s@%s, carried by a later build, failed: %s", path, sha[:7], e)
 
 
 def tag_pr(owner, repo, pr, statuses, say, thread_ts, body=""):

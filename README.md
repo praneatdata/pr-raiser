@@ -169,9 +169,9 @@ Newest first.
   takes over the pipeline, its deploy counts for this PR once GitHub confirms that it
   contains the merge commit. After a restart the bot re-reads the last day of
   #code-builds, so nothing is missed.
-- **Followers are tagged** in #code-builds when the PR gets somewhere, once per step. For
-  a PR with a card that includes a later merge's build, a release that didn't go Live, and
-  a reminder one working day before an approval runs out (CodePipeline allows 7 days).
+- **Followers are tagged** in #code-builds when the PR gets somewhere, once per step,
+  whichever build carries it. For a PR with a card they also hear when a release didn't go
+  Live, and one working day before an approval runs out (CodePipeline allows 7 days).
 - **UAT** counts once the repo's services there have switched over: Flux says in
   #code-builds when each one starts, finishes or fails. A service belongs to the repo it
   is named after (`widgets-api` → `widgets`), or else to the only repo deploying at that

@@ -56,6 +56,7 @@ def slack(monkeypatch):
     monkeypatch.setattr(cards, "_cards", {})
     monkeypatch.setattr(cards, "_recent", {})
     monkeypatch.setattr(cards, "_runs", {})
+    monkeypatch.setattr(cards, "_carried", set())
     monkeypatch.setattr(cards, "_held", {})
     monkeypatch.setattr(cards, "_tag_pr", lambda s, headline, slug, channel, ts: client.told.append(
         (slug, plain(headline), ts)))

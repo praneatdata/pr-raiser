@@ -222,16 +222,20 @@ _contained = {}
 
 def _contains(s, sha):
     """Is this PR's merge commit part of commit `sha`? None when GitHub can't say."""
-    key = (s["owner"], s["repo"], s["gh"]["merge_sha"], sha)
+    return contains(s["owner"], s["repo"], s["gh"]["merge_sha"], sha)
+
+
+def contains(owner, repo, commit, sha):
+    """Is `commit` part of commit `sha`? None when GitHub can't say."""
+    key = (owner, repo, commit, sha)
     if key not in _contained:
         try:
-            r = requests.get(
-                f"{GITHUB_API}/repos/{s['owner']}/{s['repo']}/compare/{key[2]}...{sha}",
-                headers=_headers({"owner": s["owner"], "repo": s["repo"]}),
-                params={"per_page": 1}, timeout=30)
+            r = requests.get(f"{GITHUB_API}/repos/{owner}/{repo}/compare/{commit}...{sha}",
+                             headers=_headers({"owner": owner, "repo": repo}),
+                             params={"per_page": 1}, timeout=30)
             r.raise_for_status()
         except requests.RequestException as e:
-            log.info("card %s: compare failed: %s", _name(s), e)
+            log.info("%s/%s: compare %s...%s failed: %s", owner, repo, commit[:7], sha[:7], e)
             return None
         if len(_contained) > 2000:
             _contained.clear()
@@ -913,6 +917,32 @@ def _rollout(repo, run):
     """rollouts.check for a pipeline run, once the pipeline itself is done with UAT."""
     done = run["at"].get("uat-us")
     return rollouts.check(repo, run["began"], done) if done else None
+
+
+_carried = set()           # (run, env) whose passengers were looked at already
+
+
+def carried(msg, env):
+    """The commits that got to `env` with a build that isn't their own: [(owner/repo, sha)]
+    of the runs this one overtook since the last that got as far. Each answer is given
+    once, however often the message is edited afterwards."""
+    b = parse_build(msg) if enabled() else None
+    with _lock:
+        run = _runs.get(b["id"]) if b else None
+        if not run or not run["sha"] or (b["id"], env) in _carried:
+            return []
+        if _history_read:                # until then, some of the earlier runs are unknown
+            _carried.add((b["id"], env))
+        before = sorted((r for r in _runs.values() if r["pipe"] == run["pipe"] and r["began"] < run["began"]),
+                        key=lambda r: r["began"], reverse=True)
+        out = []
+        for r in before:
+            if got_to(r, env):
+                break
+            if r["repo"] and r["sha"] and r["sha"] != run["sha"]:
+                out.append((r["repo"], r["sha"]))
+    # A branch that was reset may have lost a commit on the way.
+    return [(path, sha) for path, sha in dict.fromkeys(out) if contains(*path.split("/"), sha, run["sha"])]
 
 
 def uat_state(msg):

@@ -283,6 +283,8 @@ def test_delete_and_human_edit_ignored():
 def test_pipeline_branch_extraction():
     assert bot._pipeline_branch(_event(pipeline="pipeline-cmc-ims-api-schedules-master")) == "master"
     assert bot._pipeline_branch(_event(pipeline="pipeline-jobs-am-uat-Pipeline")) == "uat"
+    assert bot._pipeline_branch(_event(pipeline="pipeline-shop-widgets-uat-Pipeline-1A2b3C4d5E6f")) == "uat"
+    assert bot._pipeline_branch(_event(pipeline="pipeline-shop-widgets-prod-Pipeline-a9B8c7D6e5F4")) == "prod"
     assert bot._pipeline_branch(_event(pipeline="pipeline-cmc-cmc-accounts-data-sync-uat")) == "uat"
     # an unrecognised suffix must not filter every PR out
     assert bot._pipeline_branch(_event(pipeline="pipeline-some-service-xyz")) is None
@@ -334,3 +336,75 @@ def test_master_pipeline_end_to_end_no_tag_for_uat_pr():
                                                  "base": {"ref": "uat"}}])):
         bot.handle_build_notification(ev, say)
     say.assert_not_called()  # silence beats tagging the wrong person
+
+
+# --- PRs that a later merge's build takes along ---------------------------------------
+
+def test_followers_of_a_pr_without_a_card_hear_from_the_build_that_carries_it(monkeypatch):
+    """`/track` on a PR the bot didn't open: its own build was overtaken on the way."""
+    import cards
+    from test_cards import PROD, T0, build
+    for name, value in dict(_client=MagicMock(), _runs={}, _recent={}, _carried=set(), _cards={}, _history_read=True).items():
+        monkeypatch.setattr(cards, name, value)
+    prs = {c * 40: {"number": n, "html_url": f"https://gh.test/{n}", "body": "", "title": "t"} for c, n in (("a", 1), ("b", 2), ("c", 3), ("d", 4), ("e", 5))}
+    monkeypatch.setattr(cards, "contains", lambda o, r, commit, sha: commit != "e" * 40)
+    looked = []
+    monkeypatch.setattr(bot, "find_pr_for_commit", lambda o, r, sha, branch: looked.append((sha[0], branch)) or prs[sha])
+    monkeypatch.setattr(bot.kv, "kv_available", lambda: True)
+    monkeypatch.setattr(bot, "kv_get_watchers", lambda o, r, n: {f"U{n}": ""} if n != 3 else {})
+    monkeypatch.setattr(bot.handoff, "get", lambda ref: {"who": [], "note": "", "asked": {}})
+    claimed = set()
+    monkeypatch.setattr(bot, "kv_claim_status", lambda o, r, n, s: (n, s) not in claimed and not claimed.add((n, s)))
+    monkeypatch.setattr(bot, "kv_expire_notified", lambda *a: None)
+    staged = "Source:ok Build:ok DeployTo-staging-us:ok"
+    live = staged + " DeployTo-prod-uk:ok DeployTo-prod-us:ok"
+    say = MagicMock()
+
+    def arrives(*args, **kw):
+        msg = build(*args, pipe=PROD, **kw)
+        cards._remember(msg, "CB")
+        bot.handle_build_notification(msg, say)
+        return msg
+    arrives(live, "SUCCEEDED", sha="a" * 40, ts=T0, edited=T0 + 90, run="a")          # Live already: not carried again
+    arrives("Source:ok", "SUPERSEDED", sha="b" * 40, ts=T0 + 100, run="b")
+    arrives("Source:ok", "SUPERSEDED", sha="e" * 40, ts=T0 + 150, run="e")            # the branch was reset: gone again
+    arrives(staged, "SUPERSEDED", sha="c" * 40, ts=T0 + 200, edited=T0 + 300, run="c")
+    say.reset_mock()
+    looked.clear()
+    arrives(staged + " DeployTo-prod-uk:run", sha="d" * 40, ts=T0 + 400, edited=T0 + 500, run="d")
+    said = lambda: [(c.kwargs["text"].split(" — ")[0][:5], c.kwargs["text"].split(" — ")[1], c.kwargs["thread_ts"]) for c in say.call_args_list]
+    where = f"{T0 + 400:.6f}"
+    assert said() == [("<@U4>", ":white_check_mark: Deployed on Staging", where)]     # b went to Staging with c, long ago
+    arrives(live, "SUCCEEDED", sha="d" * 40, ts=T0 + 400, edited=T0 + 900, run="d")
+    assert said()[1:] == [("<@U2>", ":white_check_mark: Deployed on Live", where),
+                          ("<@U4>", ":white_check_mark: Deployed on Live", where)]
+    n = len(looked)
+    msg = arrives(live, "SUCCEEDED", sha="d" * 40, ts=T0 + 400, edited=T0 + 950, run="d")   # edited once more
+    assert len(say.call_args_list) == 3 and [x for x, _ in looked[n:]] == ["d"] and {b for _, b in looked} == {"master"}
+    cards._carried.clear()                                   # just restarted, and earlier runs may still be missing:
+    monkeypatch.setattr(cards, "_history_read", False)       # look again at the next edit
+    assert cards.carried(msg, "prod") == cards.carried(msg, "prod") == [("acme/widgets", "c" * 40), ("acme/widgets", "b" * 40)]
+
+
+def test_a_carried_pr_that_cannot_be_read_does_not_cost_the_builds_own_tag(monkeypatch):
+    import cards
+    monkeypatch.setattr(cards, "carried", lambda event, env: [("acme/widgets", "f" * 40)])
+    say = MagicMock()
+    orgs, findpr, body, mark = _resolve()
+    with orgs, findpr as fp, body, mark:
+        fp.side_effect = [RuntimeError("no token"), {"number": 7017, "html_url": "https://gh/pr/7017"}]
+        bot.handle_build_notification(_event(), say)
+    assert say.call_count == 1 and "#7017" in say.call_args.kwargs["text"]
+
+
+def test_a_pipeline_that_builds_another_branch_than_its_name_says():
+    pr = lambda n, base, merge: {"number": n, "base": {"ref": base}, "merge_commit_sha": merge, "merged_at": "2026-12-01"}
+    found = lambda *prs: (lambda r: r and r["number"])(bot.find_pr_for_commit("acme", "widgets", "abc1234", "master"))
+    with patch.object(bot.requests, "get") as get:
+        get.return_value.ok = True
+        for prs, expected in (([pr(1, "next", "abc1234f")], 1),                               # merged as this commit
+                              ([pr(1, "next", "ffff"), pr(2, "master", "eeee")], 2),
+                              ([pr(1, "next", "ffff")], None),                                # merely contains it
+                              ([pr(1, "uat", "abc1234f")], None)):                            # uat, later pushed to master
+            get.return_value.json.return_value = prs
+            assert found() == expected

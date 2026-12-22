@@ -247,7 +247,7 @@ def cards_on(monkeypatch):
     slack.chat_update = lambda **kw: slack.edits.append(kw)
     for name, value in dict(_client=slack, _headers=lambda p: {"Authorization": "t"}, _cards={}, _recent={},
                             _held={}, _repos=lambda: ["Widgets"], _tag=bot.taggers(slack)[0], _tag_pr=bot.taggers(slack)[1],
-                            _runs={}, _channel=None).items():
+                            _runs={}, _carried=set(), _channel=None).items():
         monkeypatch.setattr(cards, name, value)
     monkeypatch.setattr(cards.rollouts, "_releases", {})
     return SimpleNamespace(cards=cards, slack=slack)
