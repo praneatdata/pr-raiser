@@ -119,6 +119,15 @@ _DDL = [
          actor text)""",
     "CREATE UNIQUE INDEX IF NOT EXISTS pr_events_once ON {s}.pr_events (kind, repo, pr, stage)",
     "CREATE INDEX IF NOT EXISTS pr_events_at ON {s}.pr_events (at)",
+    # The live PR cards (cards.py): one row per PR, written when its card changes.
+    """CREATE TABLE IF NOT EXISTS {s}.pr_cards (
+         repo text NOT NULL, pr integer NOT NULL,
+         channel text NOT NULL, ts text NOT NULL,
+         active boolean NOT NULL,
+         state jsonb NOT NULL,
+         created_at timestamptz NOT NULL DEFAULT now(),
+         updated_at timestamptz NOT NULL DEFAULT now(),
+         PRIMARY KEY (repo, pr))""",
 ]
 
 # A key whose TTL has passed reads as absent (Redis semantics); expire() purges
@@ -233,6 +242,14 @@ def hgetall(key):
     rows = pg("SELECT field, value FROM {s}.kv_hash WHERE key = %(key)s AND " + _LIVE,
               {"key": key}, "all")
     return {f: v for f, v in rows}
+
+
+def hdel(key, field):
+    """Remove a hash field; returns how many were removed (0 or 1)."""
+    if not _pg():
+        return _command(["HDEL", key, field])
+    return pg("DELETE FROM {s}.kv_hash WHERE key = %(key)s AND field = %(f)s",
+              {"key": key, "f": str(field)})
 
 
 def hset_many(key, mapping):

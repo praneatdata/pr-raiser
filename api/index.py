@@ -31,7 +31,8 @@ try:
     # module-level `handler` as a BaseHTTPRequestHandler class.
     from slack_bolt.adapter.flask import SlackRequestHandler
 
-    from bot import build_app, start_discovery_refresher
+    import cards
+    from bot import build_app, gh_headers, start_discovery_refresher
 
     # Serverless (Vercel) must finish the work before replying, or the process is
     # frozen mid-way. A long-lived server sets PR_RAISER_ACK_FIRST=1: Slack gets its
@@ -45,6 +46,8 @@ try:
     _warm = [o.strip() for o in os.environ.get("PR_RAISER_WARM_ORGS", "").split(",") if o.strip()]
     if _warm:
         start_discovery_refresher(_warm)
+    if ack_first:   # long-lived server only: live PR cards need their background thread
+        cards.start(bolt_app.client, gh_headers)
     import dashboard
 except Exception:
     _init_error = traceback.format_exc()
@@ -71,6 +74,8 @@ def _debug_payload(observed_path):
         "init_ok": _init_error is None,
         "init_error": _init_error,
     }
+    if _init_error is None:
+        payload["cards"] = cards.status()    # live PR cards: is the loop running, how many
     if request.args.get("leaderboard"):
         # Read-only: tells "the cron hasn't run yet" apart from "it ran and the
         # post failed", which otherwise look identical from outside.

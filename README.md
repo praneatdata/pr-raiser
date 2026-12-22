@@ -4,14 +4,21 @@ A Slack bot that opens GitHub pull requests from Slack and then keeps you posted
 as they build and deploy.
 
 Paste a GitHub **compare link** in a channel the bot is in and it opens the PR
-for you. Or use `/pr` for a guided form. Once the PR is in, it tags you in
-**#code-builds** when the pipeline builds and deploys it, so you don't have to
+for you. Or use `/pr` for a guided form. Its reply is a **live card** that updates
+itself through checks, approval, merge, UAT, Staging and Live, and it tags you in
+**#code-builds** when the pipeline builds and deploys the PR, so you don't have to
 watch the channel. At the start of each month it posts a leaderboard of who
 raised the most PRs.
 
 ```
 you:       https://github.com/vmockinc/resume-ui/compare/uat...my-feature
-pr-raiser: 🚀 Opened PR #482 — Fix score tooltip on Safari
+pr-raiser: PR #482  Fix score tooltip on Safari
+           resume-ui  my-feature into uat
+           ✅ Checks passed
+           ✅ Approved by teammate
+           ✅ Merged by teammate today at 14:02
+           ⏳ Deploying to UAT
+           [ Follow ]  [ Open in GitHub ]
    …later, in #code-builds:
 pr-raiser: @you your PR #482 — ✅ Deployed on UAT
 ```
@@ -23,6 +30,7 @@ pr-raiser: @you your PR #482 — ✅ Deployed on UAT
 | | |
 |---|---|
 | **Opens PRs from a link** | Any `github.com/<owner>/<repo>/compare/<base>...<head>` link posted in a channel becomes a PR. Several links in one message → one PR each. |
+| **Live PR card** | One message per PR that edits itself as things happen: checks (and which failed), approvals still missing, conflicts, the merge, then UAT, or Staging and Live, including a release waiting for approval. **Follow** does what `/track` does in one click. |
 | **Cross-fork PRs** | `forkowner:branch` and `forkowner:repo:branch` heads work. |
 | **Smart titles** | A single-commit PR is titled after that commit's subject (like GitHub does); multi-commit PRs fall back to `head-owner:head → base`. |
 | **Approver DMs** | @mention teammates and each gets a DM with the PR link and who asked. |
@@ -81,6 +89,9 @@ needs no write access to the repo.
 
 Newest first.
 
+- **Live PR card** (Dec 2026) — the reply to a compare link, `/pr` or the form is one
+  message per PR that keeps itself up to date until the PR is on UAT or Live. See
+  [The live card](#the-live-card).
 - **One-round-trip `/track`** (Aug 2026) — `/track` now does a single KV write
   and no GitHub read at all, so it comfortably beats Slack's 3-second command
   deadline on a cold serverless start.
@@ -127,12 +138,37 @@ Newest first.
 
 ---
 
+## The live card
+
+| Line | Says, for example |
+|---|---|
+| Checks | Checks running (2 of 5 done) · 2 checks failed: lint, test (required) |
+| Approval | Waiting for 2 approvals · Approved by ann, 1 more needed · Changes requested by bo |
+| Merge | Has conflicts with `uat` · Needs the latest `master` before it can merge · Ready to merge · Merged by ann today at 14:02 |
+| UAT | Building for UAT · Deploying to UAT · Deployed on UAT today at 14:20 · Deploy to UAT failed |
+| Staging, Live | Deployed on Staging · Queued for Live behind an earlier release · Waiting for approval to go Live · Going Live: UK is done, US is next · Live today at 15:10 · Not Live: nobody approved the release within 7 days |
+
+- **GitHub** is polled with the bot's own tokens, one GraphQL call per token: every 15 s
+  while a PR is new or just changed, then every 1, 5 and 30 minutes as it goes quiet.
+  Checks are watched for up to 45 minutes after the merge, because some finish late.
+- **Builds** come from BuildBot's messages, matched on the merge commit. If a newer merge
+  takes over the pipeline, its deploy counts for this PR once GitHub confirms that it
+  contains the merge commit. After a restart the bot re-reads the last day of
+  #code-builds, so nothing is missed.
+- A card stops updating once the PR is deployed or closed, 15 days after a merge, or
+  after 30 days without a change. Edits don't notify anyone; the tags in #code-builds do.
+- Cards need the Postgres store and a long-lived server (`PR_RAISER_ACK_FIRST=1`, or
+  Socket Mode). Without those, or where the bot can't post, the reply is one plain line.
+
+---
+
 ## How it works
 
 ```
 Slack ──▶ /slack/events ──▶ api/index.py (Flask on Vercel)
                                  │
                                  ├─▶ bot.py       compare links, /pr, /track, modal
+                                 ├─▶ cards.py     the live PR cards: GitHub polling, build messages, edits
                                  ├─▶ kv.py        Postgres (DATABASE_URL) or Upstash — watchers, dedup, tallies
                                  ├─▶ events.py    pipeline history (raised, build and deploy stages)
                                  ├─▶ dashboard.py public dashboard data: names and counts only
@@ -142,6 +178,7 @@ Slack ──▶ /slack/events ──▶ api/index.py (Flask on Vercel)
 | File | Purpose |
 |---|---|
 | [bot.py](bot.py) | All bot logic, host-agnostic — parsing, GitHub calls, Slack handlers. |
+| [cards.py](cards.py) | The live PR card: what it says, and the background thread that keeps it current. |
 | [api/index.py](api/index.py) | HTTP Events entry point for Vercel; also serves `/debug` and `/cron/leaderboard`. |
 | [socket_mode.py](socket_mode.py) | Socket Mode entry point for local dev / Docker (no public URL needed). |
 | [kv.py](kv.py) | Minimal Upstash Redis REST client — no SDK, one command per HTTP call. |
@@ -159,6 +196,10 @@ Slack ──▶ /slack/events ──▶ api/index.py (Flask on Vercel)
 | `prlb:YYYY-MM` | hash | PRs opened that month, per user |
 | `prlb:total` | hash | PRs opened all time, per user |
 | `prlb:posted` | set | months already announced |
+| `prcards` | hash | `build_channel`: where BuildBot posts, learned from its messages |
+
+Postgres also has `pr_events` (pipeline history for the dashboard) and `pr_cards` (one
+row per live card, written only when the card changes).
 
 ---
 
@@ -219,7 +260,7 @@ pytest
 | Endpoint | What it tells you |
 |---|---|
 | `GET /` | "PR Raiser is running." (or the init traceback) |
-| `GET /debug` | commit, Python version, which env vars are set, whether KV is configured, init status |
+| `GET /debug` | commit, Python version, which env vars are set, whether KV is configured, init status, and whether the live cards' loop is running |
 | `GET /debug?tokens=1` | validity of every GitHub token (one API call each) |
 | `GET /cron/leaderboard?dry=1` | renders next post without sending it |
 

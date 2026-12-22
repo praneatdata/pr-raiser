@@ -29,6 +29,7 @@ except ImportError:
 logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)s  %(message)s")
 log = logging.getLogger("pr-raiser")
 
+import cards
 import events
 import kv
 from approvers import APPROVERS
@@ -646,6 +647,30 @@ def _pr_result_text(status, result):
     return f":x: Couldn't open the PR (HTTP {result.status_code}).\n{detail}"
 
 
+def _post_card(client, channel, p, status, pr, thread_ts=None):
+    """Show a PR that was just opened, or was already open, as a live card (cards.py).
+    False means send the plain reply instead: cards are off, Slack refused this one,
+    there is no PR to show, or the PR has a card already."""
+    if client is None or not cards.enabled():
+        return False
+    if status == "created":
+        mentions = approver_mentions(p)
+        note = f"{mentions} please review and approve when you can." if mentions else ""
+    elif status == "exists" and not cards.find(p["owner"], p["repo"], pr["number"]):
+        note = "This PR was already open."
+    else:
+        return False
+    return cards.post(client, channel, p, pr, _pr_result_text(status, pr), thread_ts, note)
+
+
+def _reply_text(client, p, status, result):
+    """The plain reply for a create_pr outcome, pointing at the PR's card if it has one."""
+    text = _pr_result_text(status, result)
+    card = cards.find(p["owner"], p["repo"], result["number"]) if status == "exists" else None
+    link = cards.permalink(client, card["channel"], card["ts"]) if card else ""
+    return f"{text}. <{link}|See its card>" if link else text
+
+
 def _rank_repos(blob, repos):
     """Org repos fuzzily ranked by how well their name matches the build message:
     the fraction of the repo name's tokens present as words, best first. Ties
@@ -853,12 +878,14 @@ def handle_message(event, say, client=None, context=None, logger=None):
         # the updated content (event["message"]) rather than dropping it.
         inner = event.get("message") or {}
         if inner.get("bot_id"):
+            cards.on_build(inner, event.get("channel"))
             handle_build_notification(inner, say, logger)
         return
 
     if event.get("bot_id") or subtype == "bot_message":
         # Bot messages (e.g. BuildBot) never open PRs, but a build outcome
-        # tags the PR's requester.
+        # moves the PR's card and tags its requester.
+        cards.on_build(event, event.get("channel"))
         handle_build_notification(event, say, logger)
         return
     if subtype:
@@ -907,7 +934,11 @@ def handle_message(event, say, client=None, context=None, logger=None):
         except requests.RequestException as e:
             lines.append(f":x: GitHub request failed for `{p['owner']}/{p['repo']}`: {e}")
             continue
-        line = _pr_result_text(status, result)
+        if _post_card(client, event.get("channel"), p, status, result, thread_ts):
+            if status == "created":
+                created.append(result)
+            continue
+        line = _reply_text(client, p, status, result)
         if status == "created":
             mentions = approver_mentions(p)
             if mentions:
@@ -915,7 +946,8 @@ def handle_message(event, say, client=None, context=None, logger=None):
             created.append(result)
         lines.append(line)
 
-    say(text="\n\n".join(lines), thread_ts=thread_ts)
+    if lines:
+        say(text="\n\n".join(lines), thread_ts=thread_ts)
 
     # DM anyone @mentioned anywhere in the message (excluding the bot) each PR
     # that was newly opened, asking them to approve.
@@ -996,8 +1028,9 @@ def handle_pr_command(ack, command, respond, client=None, context=None, logger=N
         respond(f":x: GitHub request failed: {e}")
         return
 
-    # in_channel so the whole channel sees the PR, matching the link flow
-    respond(text=_pr_result_text(status, result), response_type="in_channel")
+    if not _post_card(client, command.get("channel_id"), p, status, result):
+        # in_channel so the whole channel sees the PR, matching the link flow
+        respond(text=_reply_text(client, p, status, result), response_type="in_channel")
 
     if status == "created" and approver_ids and client is not None:
         dm_approvers(client, approver_ids, result, requester=command.get("user_id"), logger=logger)
@@ -1138,7 +1171,8 @@ def handle_pr_modal_submission(ack, body, view, client=None, context=None, logge
         _post_modal_result(client, channel, requester, f":x: GitHub request failed: {e}", logger)
         return
 
-    _post_modal_result(client, channel, requester, _pr_result_text(status, result), logger)
+    if not any(_post_card(client, target, p, status, result) for target in (channel, requester)):
+        _post_modal_result(client, channel, requester, _reply_text(client, p, status, result), logger)
 
     if status == "created" and approvers and client is not None:
         dm_approvers(client, approvers, result, requester=requester, logger=logger)
@@ -1221,6 +1255,58 @@ def handle_track_command(ack, command, respond, context=None, logger=None):
         respond(f":x: Request failed: {e}")
 
 
+def _whisper(client, body, respond, text, blocks):
+    """Answer a click so that only the person who clicked sees it, next to the card."""
+    box = body.get("container") or {}
+    try:
+        client.chat_postEphemeral(channel=box["channel_id"], user=body["user"]["id"], text=text, blocks=blocks,
+                                  thread_ts=(body.get("message") or {}).get("thread_ts"))
+    except Exception as e:
+        log.info("ephemeral reply failed, using the response URL: %s", e)
+        respond(text=text, blocks=blocks, response_type="ephemeral", replace_original=False)
+
+
+def handle_follow(ack, body, action, client, respond):
+    """The card's Follow button: what /track does, for the person who clicked."""
+    ack()
+    m = PR_REF_RE.fullmatch(action.get("value") or "")
+    if not m:
+        return
+    owner, repo, number = m.groups()
+    pr = f"<https://github.com/{owner}/{repo}/pull/{number}|PR #{number}>"
+    buttons = []
+    try:
+        new = kv_add_watchers(owner, repo, number, {body["user"]["id"]: ""})
+        text = (f":bell: You {'now' if new else 'already'} follow {pr}. "
+                "I'll tag you in #code-builds when it builds and deploys.")
+        buttons = [{"type": "actions", "elements": [
+            {"type": "button", "action_id": cards.UNFOLLOW_ACTION, "value": action["value"],
+             "text": {"type": "plain_text", "text": "Stop following"}}]}]
+    except (requests.RequestException, RuntimeError) as e:
+        log.warning("follow %s failed: %s", action["value"], e)
+        text = f":x: I couldn't save that you follow {pr}. Try again in a minute."
+    _whisper(client, body, respond, text,
+             [{"type": "section", "text": {"type": "mrkdwn", "text": text}}, *buttons])
+
+
+def handle_unfollow(ack, body, action, respond):
+    """Stop following, from the reply handle_follow sent."""
+    ack()
+    m = PR_REF_RE.fullmatch(action.get("value") or "")
+    if not m:
+        return
+    owner, repo, number = m.groups()
+    pr = f"<https://github.com/{owner}/{repo}/pull/{number}|PR #{number}>"
+    try:
+        kv.hdel(_kv_watch_key(owner, repo, number), body["user"]["id"])
+    except (requests.RequestException, RuntimeError) as e:
+        log.warning("unfollow %s failed: %s", action["value"], e)
+        respond(text=f":x: I couldn't change that for {pr}. Try again in a minute.",
+                response_type="ephemeral", replace_original=False)
+        return
+    respond(text=f":no_bell: You no longer follow {pr}. I won't tag you about it.", replace_original=True)
+
+
 def build_app(process_before_response=False, token_verification=True):
     """Build a Bolt App wired with the message listener.
 
@@ -1245,4 +1331,7 @@ def build_app(process_before_response=False, token_verification=True):
     app.command("/track")(handle_track_command)
     app.view("pr_modal")(handle_pr_modal_submission)
     app.options(REPO_SELECT_ACTION)(handle_repo_options)
+    app.action(cards.FOLLOW_ACTION)(handle_follow)
+    app.action(cards.UNFOLLOW_ACTION)(handle_unfollow)
+    app.action(cards.OPEN_ACTION)(lambda ack: ack())   # a link button reports its clicks too
     return app

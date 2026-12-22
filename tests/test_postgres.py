@@ -232,3 +232,85 @@ def test_dashboard_payload_is_public_safe_and_measures_the_pipeline(monkeypatch)
     assert [f["what"] for f in p["feed"]][:1] == ["went live"]
     assert p["feed"][0]["who"] == "Asha"
     assert p["health"]["github"]["status"] == "ok" and p["health"]["bot"]["store"] == "postgres"
+
+
+# --- live PR cards (cards.py) ---------------------------------------------------------
+
+@pytest.fixture
+def cards_on(monkeypatch):
+    """Cards on against the real store, with Slack and GitHub faked; the loop is not started."""
+    import cards
+    slack = SimpleNamespace(
+        edits=[], chat_postMessage=lambda **kw: {"channel": kw["channel"], "ts": "10.5"},
+        chat_getPermalink=lambda **kw: {"permalink": "https://slack.test/x"})
+    slack.chat_update = lambda **kw: slack.edits.append(kw)
+    for name, value in dict(_client=slack, _headers=lambda p: {"Authorization": "t"}, _cards={}, _recent={},
+                            _channel=None).items():
+        monkeypatch.setattr(cards, name, value)
+    return SimpleNamespace(cards=cards, slack=slack)
+
+
+CARD_P = {"owner": "Acme", "repo": "Widgets", "api_head": "feature", "base_branch": "uat", "requester": "U1"}
+CARD_PR = {"number": 7, "html_url": "https://github.com/Acme/Widgets/pull/7", "title": "Fix “it” {now} 100%"}
+
+
+def open_node(**kw):
+    return {"title": CARD_PR["title"], "state": "OPEN", "headRefOid": "h1", "baseRefName": "uat", **kw}
+
+
+def test_a_card_survives_a_restart(cards_on, monkeypatch):
+    cards = cards_on.cards
+    assert cards.post(cards_on.slack, "C1", CARD_P, CARD_PR, "Opened", thread_ts="1.1")
+    before = cards._cards[("acme/widgets", 7)].s
+    cards._cards.clear()                                          # the bot restarts
+    assert cards.find("acme", "WIDGETS", 7)["ts"] == "10.5"       # still known, from the table
+    cards._restore()
+    card = cards._cards[("acme/widgets", 7)]
+    assert card.s == before and card.due == 0
+    writes = []
+    real = kv.pg
+    monkeypatch.setattr(kv, "pg", lambda q, *a, **k: writes.append(q) or real(q, *a, **k))
+    monkeypatch.setattr(cards, "fetch", lambda h, prs: [open_node()])
+    cards._tick(0.0)
+    cards._tick(0.0)
+    first = len(writes)
+    for c in cards._cards.values():
+        c.due = 0
+    cards._tick(0.0)
+    assert first == 1 and len(writes) == 1                        # polling alone never touches the database
+
+
+def test_a_finished_card_is_not_picked_up_again_and_old_ones_go(cards_on, monkeypatch):
+    cards = cards_on.cards
+    assert cards.post(cards_on.slack, "C1", CARD_P, CARD_PR, "Opened")
+    monkeypatch.setattr(cards, "fetch", lambda h, prs: [open_node(state="CLOSED")])
+    cards._tick(0.0)
+    assert cards._cards == {} and cards.find("acme", "widgets", 7) is None
+    cards._restore()
+    assert cards._cards == {}
+    assert kv.pg("SELECT active FROM {s}.pr_cards", fetch="all") == [(False,)]
+    kv.pg("UPDATE {s}.pr_cards SET updated_at = now() - interval '91 days'")
+    cards._restore()
+    assert kv.pg("SELECT count(*) FROM {s}.pr_cards", fetch="one") == (0,)
+
+
+def test_the_build_channel_is_remembered(cards_on):
+    cards = cards_on.cards
+    cards.on_build({"ts": "20.0", "attachments": [{"fields": [{"title": "pipeline-x-uat", "value": "STARTED"}]}]}, "CB")
+    cards._channel = None
+    cards._restore()
+    assert cards._channel == "CB"
+
+
+def test_start_turns_cards_on(cards_on, monkeypatch):
+    cards = cards_on.cards
+    monkeypatch.setattr(cards, "_loop", lambda client: None)
+    assert cards.start(cards_on.slack, bot.gh_headers) is not None
+    assert cards.status()["on"] is True and cards.status()["updating"] == 0
+
+
+def test_unfollow_removes_one_watcher():
+    bot.kv_add_watchers("acme", "widgets", 7, {"U1": "", "U2": "note"})
+    assert kv.hdel(bot._kv_watch_key("acme", "widgets", 7), "U1") == 1
+    assert kv.hdel(bot._kv_watch_key("acme", "widgets", 7), "U1") == 0
+    assert bot.kv_get_watchers("acme", "widgets", 7) == {"U2": "note"}

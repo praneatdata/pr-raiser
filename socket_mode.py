@@ -10,11 +10,13 @@ import os
 
 from slack_bolt.adapter.socket_mode import SocketModeHandler
 
-from bot import build_app, log
+import cards
+from bot import build_app, gh_headers, log
 
 app = build_app()
 
 if __name__ == "__main__":
+    cards.start(app.client, gh_headers)
     handler = SocketModeHandler(app, os.environ["SLACK_APP_TOKEN"])
     log.info("PR Raiser is up (Socket Mode). Waiting for compare links…")
     handler.start()
