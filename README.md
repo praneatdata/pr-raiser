@@ -102,6 +102,8 @@ didn't get there. Only you see it.
 
 Newest first.
 
+- **PRs from Claude Code** (Dec 2026) — type `/pr connect` once, then ask Claude to raise the
+  PR. It writes the title and a description for the reviewers.
 - **One change, several repos** (Dec 2026) — `/track <branch name>` shows how far it is in
   each repo, and the cards of its PRs say "Live in 2 of 4 repos" and which are missing.
 - **Raise master PR** (Dec 2026) — a button on the card of a PR that was merged into `uat`.
@@ -209,6 +211,17 @@ Testers are only tagged in #code-builds, so they need to be in that channel.
 
 ---
 
+### PRs from Claude Code
+
+`/pr connect` answers with a command to run once in a terminal. From then on you can ask
+Claude Code things like "push this and raise a PR to uat" or "how far is checkout-v2?".
+Claude writes the title and the description, the PR counts as yours, and its card appears in
+the channel. Testers are added on the card, as for any PR.
+
+The key in that command is yours alone. `/pr connect` replaces it, `/pr disconnect` turns it
+off, and it stops working when your Slack account is deactivated. It is good for the org's
+repositories only, and for 40 PRs an hour.
+
 ### One change, several repos
 
 When PRs in other repos have a branch of the same name, the card gets a line like "This
@@ -238,6 +251,7 @@ Slack ──▶ /slack/events ──▶ api/index.py (Flask under gunicorn)
                                  ├─▶ bot.py       compare links, /pr, /track, modal
                                  ├─▶ cards.py     the live PR cards: GitHub polling, build messages, edits
                                  ├─▶ handoff.py   testers: who is asked after a deploy, and the answer
+                                 ├─▶ mcp_server.py  /mcp: Claude raises PRs, and asks how far a change is
                                  ├─▶ changes.py   one change in several repos: how far is each?
                                  ├─▶ promote.py   from UAT to Live: finds the branch, links the two PRs
                                  ├─▶ releases.py  what is stuck between Staging and Live (/track alone)
@@ -253,6 +267,7 @@ Slack ──▶ /slack/events ──▶ api/index.py (Flask under gunicorn)
 | [bot.py](bot.py) | All bot logic, host-agnostic — parsing, GitHub calls, Slack handlers. |
 | [cards.py](cards.py) | The live PR card: what it says, and the background thread that keeps it current. |
 | [handoff.py](handoff.py) | Testers: the form, the request under a deploy, and the answer. |
+| [mcp_server.py](mcp_server.py) | PRs from Claude Code: the keys of `/pr connect`, and an MCP server at `/mcp`. |
 | [changes.py](changes.py) | `/track <branch>` and the line on the cards about the same change in other repos. |
 | [promote.py](promote.py) | "Raise master PR": which branch and PR go with a UAT PR, and linking their cards. |
 | [releases.py](releases.py) | The list behind `/track` on its own: releases waiting for approval or not Live. |

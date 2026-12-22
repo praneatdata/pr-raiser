@@ -5,6 +5,7 @@ Routes go by the path's *suffix*, so anything in front of it is fine.
 
 Requires SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET and GITHUB_TOKEN.
 """
+import json
 import logging
 import os
 import re
@@ -13,7 +14,7 @@ import traceback
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from flask import Flask, jsonify, request, send_from_directory
+from flask import Flask, Response, jsonify, request, send_from_directory
 
 log = logging.getLogger("pr-raiser")
 app = Flask(__name__)
@@ -41,6 +42,7 @@ try:
     if ack_first:   # live PR cards need their background thread
         start_cards(bolt_app.client)
     import dashboard
+    import mcp_server
 except Exception:
     _init_error = traceback.format_exc()
 
@@ -159,6 +161,12 @@ def route(subpath):
         if getattr(resp, "status_code", 200) < 400:
             dashboard.note_slack_event()
         return resp
+
+    if tail.endswith("/mcp"):              # Claude raising PRs for whoever has a key
+        if _init_error:
+            return {"error": "app failed to initialize"}, 500
+        body, status, headers = mcp_server.handle(request)
+        return Response(body and json.dumps(body), status, {"Content-Type": "application/json", **headers})
 
     if tail.endswith("/api/dashboard"):
         if _init_error:

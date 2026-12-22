@@ -34,6 +34,7 @@ import changes
 import events
 import handoff
 import kv
+import mcp_server
 import promote
 import releases
 from approvers import APPROVERS
@@ -636,7 +637,7 @@ def create_pr(p):
 def _pr_result_text(status, result):
     """Slack text for a create_pr outcome (created / exists / error)."""
     if status == "created":
-        return f":rocket: Opened <{result['html_url']}|PR #{result['number']}> — {result['title']}"
+        return f":rocket: Opened <{result['html_url']}|PR #{result['number']}> — {cards.esc(result['title'])}"
     if status == "exists":
         return f":information_source: A PR is already open: <{result['html_url']}|PR #{result['number']}>"
     if getattr(result, "status_code", None) == 404:
@@ -682,6 +683,20 @@ def _reply_text(client, p, status, result):
     card = cards.find(p["owner"], p["repo"], result["number"]) if status == "exists" else None
     link = cards.permalink(client, card["channel"], card["ts"]) if card else ""
     return f"{text}. <{link}|See its card>" if link else text
+
+
+def _open_and_show(client, p, channel, thread_ts=None, logger=None):
+    """create_pr, with the outcome shown in the channel, or to whoever asked when the bot
+    can't post there. Returns create_pr's (status, result)."""
+    try:
+        status, result = create_pr(p)
+    except requests.RequestException as e:
+        _post_modal_result(client, channel, p["requester"], f":x: GitHub request failed: {e}", logger, thread_ts)
+        return "error", None
+    if not any(_post_card(client, target, p, status, result, thread)
+               for target, thread in ((channel, thread_ts), (p["requester"], None))):
+        _post_modal_result(client, channel, p["requester"], _reply_text(client, p, status, result), logger, thread_ts)
+    return status, result
 
 
 def _rank_repos(blob, repos):
@@ -1080,6 +1095,10 @@ def handle_pr_command(ack, command, respond, client=None, context=None, logger=N
         return
 
     ack()
+    key = {"connect": mcp_server.connect, "disconnect": mcp_server.disconnect}.get(text.strip().lower())
+    if key:
+        respond(text=key(command["user_id"]))      # only they see it
+        return
     cmd_part, title, body = split_command_title_body(text)
     parts = _split_top_level(text)  # a 4th pipe segment is a deploy message
     note = parts[3] if len(parts) > 3 and parts[3] else None
@@ -1089,7 +1108,8 @@ def handle_pr_command(ack, command, respond, client=None, context=None, logger=N
                 "• fork PR: `/pr owner/repo base forkowner:branch`\n"
                 "• compare style also works: `/pr owner/repo base...head`\n"
                 "• custom title/body: `/pr owner/repo base head | Title | Body`\n"
-                "• message a teammate on deploy: `/pr … @teammate | Title | Body | Message`")
+                "• message a teammate on deploy: `/pr … @teammate | Title | Body | Message`\n"
+                "• let Claude Code raise PRs for you: `/pr connect`")
         return
     if title:
         p["title"] = _strip_mentions(title)
@@ -1121,6 +1141,7 @@ def handle_pr_command(ack, command, respond, client=None, context=None, logger=N
 
 
 DEFAULT_REPO_OWNER = "vmockinc"  # pre-filled in the /pr form; most PRs are under this org
+PR_CHANNEL = os.environ.get("LEADERBOARD_CHANNEL", "C0BHZSMFZB4")   # where PRs are raised, as in leaderboard.py
 
 
 def _input_block(block_id, label, placeholder=None, multiline=False, optional=False,
@@ -1258,15 +1279,7 @@ def handle_pr_modal_submission(ack, body, view, client=None, context=None, logge
         p["deploy_note"] = deploy_note
         p["deploy_watchers"] = approvers
 
-    try:
-        status, result = create_pr(p)
-    except requests.RequestException as e:
-        _post_modal_result(client, channel, requester, f":x: GitHub request failed: {e}", logger, thread_ts)
-        return
-
-    if not any(_post_card(client, target, p, status, result, thread)
-               for target, thread in ((channel, thread_ts), (requester, None))):
-        _post_modal_result(client, channel, requester, _reply_text(client, p, status, result), logger, thread_ts)
+    status, result = _open_and_show(client, p, channel, thread_ts, logger)
     if p["from"] and status != "error":
         promote.carry_over(p["from"], p, result)
 
@@ -1277,6 +1290,19 @@ def handle_pr_modal_submission(ack, body, view, client=None, context=None, logge
 # A pull request reference: a github.com/.../pull/N link, or owner/repo#N / owner/repo N.
 PR_URL_RE = re.compile(r"github\.com/([^/\s<>|]+)/([^/\s<>|]+)/pull/(\d+)", re.IGNORECASE)
 PR_REF_RE = re.compile(r"([\w.-]+)/([\w.-]+)[#\s]+(\d+)")
+
+
+def open_pr_for_claude(client, repo, base, head, title, body, user):
+    """A PR raised with someone's key (mcp_server.py): (status, what to tell Claude). Its card
+    goes to the channel PRs are raised in. What went wrong is only for the one who asked."""
+    p = parse_compare(DEFAULT_REPO_OWNER, repo, f"{base}...{head}")
+    p.update(title=title, body=body, requester=user)
+    status, result = create_pr(p)
+    if status == "error":
+        return status, _pr_result_text(status, result)
+    if status == "created" and not any(_post_card(client, target, p, status, result) for target in (PR_CHANNEL, user)):
+        _post_modal_result(client, PR_CHANNEL, user, _reply_text(client, p, status, result))
+    return status, _pr_result_text(status, result)
 
 
 def handle_track_command(ack, command, respond, context=None, logger=None):
@@ -1438,4 +1464,6 @@ def build_app(process_before_response=False, token_verification=True):
     app.action(cards.OPEN_ACTION)(lambda ack: ack())   # a link button reports its clicks too
     handoff.register(app, kv_get_watchers)
     promote.register(app, gh_headers, build_pr_modal, kv_get_watchers, kv_add_watchers)
+    mcp_server.setup(app.client, DEFAULT_REPO_OWNER, lambda: list_org_repos(DEFAULT_REPO_OWNER),
+                     lambda *a: open_pr_for_claude(app.client, *a))
     return app
