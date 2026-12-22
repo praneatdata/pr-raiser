@@ -103,7 +103,7 @@ Newest first.
   without posting or consuming the month; `&month=YYYY-MM` previews a specific
   month.
 - **Monthly PR leaderboard** — posted to the raising channel on the 1st at 04:00
-  UTC via Vercel Cron. Counts are incremented as PRs are opened (no history
+  UTC by a timer on the server. Counts are incremented as PRs are opened (no history
   scan), bucketed in IST, and seeded with a frozen pre-counter baseline so
   all-time totals didn't restart at zero. Idempotent — a retry can't double-post.
 - **Commit-derived PR titles** — a compare holding exactly one real commit is
@@ -165,23 +165,23 @@ Newest first.
 ## How it works
 
 ```
-Slack ──▶ /slack/events ──▶ api/index.py (Flask on Vercel)
+Slack ──▶ /slack/events ──▶ api/index.py (Flask under gunicorn)
                                  │
                                  ├─▶ bot.py       compare links, /pr, /track, modal
                                  ├─▶ cards.py     the live PR cards: GitHub polling, build messages, edits
-                                 ├─▶ kv.py        Postgres (DATABASE_URL) or Upstash — watchers, dedup, tallies
+                                 ├─▶ kv.py        Postgres (DATABASE_URL) — watchers, dedup, tallies
                                  ├─▶ events.py    pipeline history (raised, build and deploy stages)
                                  ├─▶ dashboard.py public dashboard data: names and counts only
-                                 └─▶ leaderboard.py  monthly post (Vercel Cron → /cron/leaderboard)
+                                 └─▶ leaderboard.py  monthly post (server timer → /cron/leaderboard)
 ```
 
 | File | Purpose |
 |---|---|
 | [bot.py](bot.py) | All bot logic, host-agnostic — parsing, GitHub calls, Slack handlers. |
 | [cards.py](cards.py) | The live PR card: what it says, and the background thread that keeps it current. |
-| [api/index.py](api/index.py) | HTTP Events entry point for Vercel; also serves `/debug` and `/cron/leaderboard`. |
+| [api/index.py](api/index.py) | HTTP entry point: Slack's events, the dashboard, `/debug` and `/cron/leaderboard`. |
 | [socket_mode.py](socket_mode.py) | Socket Mode entry point for local dev / Docker (no public URL needed). |
-| [kv.py](kv.py) | Minimal Upstash Redis REST client — no SDK, one command per HTTP call. |
+| [kv.py](kv.py) | The store: Postgres. The older Upstash client is still behind the same functions. |
 | [leaderboard.py](leaderboard.py) | Monthly leaderboard message + idempotent posting. |
 | [repo_tokens.py](repo_tokens.py) | Repo → GitHub token env-var **overrides** (values are env var *names*, never tokens). |
 | [approvers.py](approvers.py) | Repo → Slack member IDs to ping for approval. |
@@ -213,31 +213,31 @@ row per live card, written only when the card changes).
    | Variable | Needed for |
    |---|---|
    | `SLACK_BOT_TOKEN` | always |
-   | `SLACK_SIGNING_SECRET` | HTTP mode (Vercel) |
+   | `SLACK_SIGNING_SECRET` | HTTP mode (production) |
    | `SLACK_APP_TOKEN` | Socket Mode only |
    | `GITHUB_TOKEN` | always — classic PAT, `repo` scope |
    | `GITHUB_TOKEN_*` | extra accounts' tokens for repos the default can't reach |
-   | `KV_REST_API_URL` / `KV_REST_API_TOKEN` | `/track` + leaderboard (or the `UPSTASH_REDIS_REST_*` pair) |
+   | `DATABASE_URL` | Postgres: `/track`, the leaderboard, live cards and the dashboard |
    | `CRON_SECRET` | authenticates the leaderboard cron endpoint |
    | `LEADERBOARD_CHANNEL` | optional leaderboard channel override |
 
 3. Add approvers in [approvers.py](approvers.py) if you want automatic review
    pings per repo.
 
-Without a KV configured everything still works — `/track` falls back to writing
+Without a database everything still works — `/track` falls back to writing
 hidden markers into the PR body, which requires push access to that repo.
 
 ## Running
 
-**Vercel (production).** `vercel.json` rewrites every path to `api/index.py` and
-registers the monthly cron. Env-var changes require a redeploy to take effect.
-
-**vmock box (https://pr-raiser.vmock.fun).** `.github/workflows/deploy.yml` runs the
-tests on every push and pull request; a push to `main` then deploys to the box, which
+**Production (https://pr-raiser.vmock.fun).** `.github/workflows/deploy.yml` runs the
+tests on every push and pull request; a push to `main` then deploys to our server, which
 builds that commit itself and runs `api/index.py` under gunicorn. Its env comes from this
 repo's Actions secrets, named as in `.env.example` except `GITHUB_TOKEN*`, stored as
 `GH_TOKEN*` because GitHub reserves the `GITHUB_` prefix. After changing a secret, run
 the workflow again (Actions → deploy → Run workflow).
+
+Vercel is no longer used. `vercel.json` is only there to stop it from deploying pushes,
+and can go once the old Vercel project is deleted.
 
 **Local / Docker (Socket Mode).**
 
@@ -266,9 +266,6 @@ pytest
 
 ## Notes
 
-- `socket_mode.py` must **not** be renamed to `app.py` / `main.py` / `index.py` /
-  `server.py` — Vercel's zero-config Python detection would serve it instead of
-  `api/index.py`.
 - The corporate TLS proxy re-signs certificates without an Authority Key
   Identifier, which Python 3.13+ rejects; `bot.build_app()` keeps full
   verification but clears `VERIFY_X509_STRICT`. The Docker image trusts
