@@ -8,7 +8,8 @@ Where a card's facts come from:
   Builds  BuildBot's messages, which the bot already receives (on_build), matched on
           the PR's merge commit. When a newer merge takes over the pipeline, that
           later build deploys this PR too, so it counts once GitHub confirms it
-          contains the merge commit.
+          contains the merge commit. UAT counts once its services have switched over
+          as well (rollouts.py).
 
 start() turns cards on. They need a long-lived process and the Postgres store; without
 those, or when Slack refuses the card, post() returns False and the caller sends the
@@ -29,6 +30,7 @@ import requests
 from slack_sdk.errors import SlackApiError
 
 import kv
+import rollouts
 
 log = logging.getLogger("pr-raiser")
 
@@ -60,6 +62,21 @@ _COMMIT_RE = re.compile(r"FullRepositoryId=([\w.-]+/[\w.-]+)&(?:amp;)?Commit=([0
 _RESULT = {":white_check_mark:": "ok", "✅": "ok", ":x:": "fail", "❌": "fail", ":no_entry:": "stop"}
 
 
+def _why_failed(fields):
+    """What went wrong with a build that never got to the code, or "". BuildBot gives the
+    phase that failed and CodeBuild's error, if there is one. A failure in the last phase
+    says nothing: that is where the images are built, so it can be the code too."""
+    context = fields.get("Build Context", "").lower()
+    phases = set(re.findall(r":x:\s*([A-Z_]+)", fields.get("Build", "")))
+    if "installing runtimes" in context:
+        return "the build server couldn't install its runtimes, before it got to the code"
+    if re.search(r"executing command: (wget|curl)\b", context):
+        return "a build tool couldn't be downloaded, before it got to the code"
+    if phases & {"SUBMITTED", "QUEUED", "PROVISIONING", "DOWNLOAD_SOURCE"}:
+        return "the build server couldn't be set up, before it got to the code"
+    return ""
+
+
 def parse_build(msg):
     """A BuildBot message as plain facts, or None when it is something else.
 
@@ -88,6 +105,7 @@ def parse_build(msg):
         "id": footer or ts, "msg": ts, "pipe": pipe,
         "v": float((msg.get("edited") or {}).get("ts") or ts),
         "state": state, "stages": stages,
+        "why": _why_failed(fields) if stages.get("build") == "fail" else "",
         # Stages whose deploy job has started: a stage can also just sit waiting for
         # someone to approve it.
         "busy": [t.lower().replace("deployto-", "") for t in fields if t.lower().startswith("deployto-")],
@@ -311,15 +329,32 @@ _REACHED = {"uat-us": 1, "staging-us": 1, "prod-uk": 2, "prod-us": 3}
 _DEAD = {"FAILED", "SUPERSEDED", "CANCELED", "CANCELLED", "STOPPED"}
 
 
+def _uat_failed(run):
+    """(what happened, release) when UAT didn't take the new version of a service."""
+    r = run.get("rollout")
+    return (r[0], r[2]) if r and r[0] not in ("ok", "run") else None
+
+
+def _passed(run):
+    """{stage: when} for the deploy stages a run is through. UAT only counts once the
+    services it upgrades there have switched over."""
+    out, r = dict(run["at"]), run.get("rollout")
+    if "uat-us" in out and r:
+        if r[0] == "ok":
+            out["uat-us"] = max(out["uat-us"], r[1])
+        else:
+            del out["uat-us"]
+    return out
+
+
 def _best_run(s):
     """The pipeline run that says most about where this PR is: the one furthest along,
     then one still going over one that failed or was superseded, then one already in the
     Live step over one queued behind it, then the newest."""
     def rank(run):
         st = run["stages"]
-        return (max((_REACHED.get(x, 1) for x, r in st.items() if r == "ok" and x not in ("source", "build")),
-                    default=0),
-                run["state"] not in _DEAD and "fail" not in st.values(),
+        return (max((_REACHED.get(x, 1) for x in _passed(run)), default=0),
+                run["state"] not in _DEAD and "fail" not in st.values() and not _uat_failed(run),
                 any(x.startswith("prod-") for x in st), run["began"])
     return max(s["runs"].values(), key=rank, default=None)
 
@@ -328,7 +363,7 @@ def _reached(s):
     """{stage: when} for every deploy stage a run carrying this PR got through."""
     out = {}
     for run in s["runs"].values():
-        for stage, at in run["at"].items():
+        for stage, at in _passed(run).items():
             out[stage] = min(at, out.get(stage, at))
     return out
 
@@ -336,6 +371,11 @@ def _reached(s):
 def _region(done, env):
     """When `env` was reached in any region, or None."""
     return min((at for stage, at in done.items() if stage.split("-")[0] == env), default=None)
+
+
+def uat_failure(what, release):
+    """In words, for the card and the tag."""
+    return f"Not on UAT: updating `{release}` failed" + (" and was rolled back" if what == "rolled back" else "")
 
 
 def _live(s):
@@ -409,9 +449,12 @@ def _deploy_rows(s, now):
     elif first == "staging" and prod and first_result is None:
         pass                                       # this pipeline goes straight to Live
     elif st.get("build") == "fail":
-        rows.append((BAD, _link(run["link"], "Build failed")))
+        why = run.get("why")
+        rows.append((BAD, _link(run["link"], "Build failed") + (f": {why}" if why else "")))
     elif first_result == "fail":
         rows.append((BAD, _link(run["link"], f"Deploy to {label} failed")))
+    elif first == "uat" and _uat_failed(run):
+        rows.append((BAD, uat_failure(*_uat_failed(run))))
     elif superseded:
         rows.append((WAIT, "A newer merge took over this build and will deploy this PR too"))
     elif run["state"] in _DEAD:
@@ -439,7 +482,8 @@ def finished(s, now):
         return now - s["changed"] > QUIET_LIMIT
     since, run = now - gh["merged_at"], _best_run(s)
     if run:
-        deployed = _live(s) or _region(_reached(s), "uat") or run["state"] == "SUCCEEDED"
+        deployed = _live(s) or _region(_reached(s), "uat") or \
+            (run["state"] == "SUCCEEDED" and "uat-us" not in run["stages"])
     else:
         deployed = now - s["noticed"] > BUILD_GRACE
     return since > DEPLOY_LIMIT or bool(deployed and _checks_over(s, now))
@@ -484,7 +528,10 @@ class Card:
 
 
 _client = None
-_headers = None
+_headers = None            # bot.gh_headers
+_repos = None              # the org's repo names, to tell whose service is updated on UAT
+_tag = None                # bot.handle_build_notification, for tags that had to wait
+_held = {}                 # repo -> when to look again at services still switching over
 _cards = {}                # (repo in lower case, number) -> Card
 _recent = {}               # build messages by ts: a build starts before its merge is noticed
 _lock = threading.Lock()   # guards the two dicts above
@@ -501,7 +548,8 @@ def status():
     """For /debug: whether the loop is alive, and how many cards it is updating."""
     if not enabled():
         return {"on": False}
-    return {"on": True, "updating": len(_cards), "last_look_seconds_ago": round(time.time() - _looked)}
+    return {"on": True, "updating": len(_cards), "builds_seen": len(_recent),
+            "last_look_seconds_ago": round(time.time() - _looked)}
 
 
 def _key(owner, repo, number):
@@ -692,7 +740,7 @@ def _apply_build(card, b):
     run["stages"] = {**old, **new}
     run["busy"] = sorted({*run["busy"], *b["busy"]})
     if newer:
-        run.update(v=b["v"], state=b["state"])
+        run.update(v=b["v"], state=b["state"], why=b["why"])
         if b["msg"] != run["msg"]:
             run.update(msg=b["msg"], channel=b.get("channel"), link=None)
     for stage, result in run["stages"].items():
@@ -700,7 +748,44 @@ def _apply_build(card, b):
             run["at"].setdefault(stage, b["v"])
         elif result != "ok":
             run["at"].pop(stage, None)
+    run["rollout"] = _rollout(s["repo"], run)
     return True
+
+
+def _rollout(repo, run):
+    """rollouts.check for a pipeline run, once the pipeline itself is done with UAT."""
+    done = run["at"].get("uat-us")
+    return rollouts.check(repo, run["began"], done) if done else None
+
+
+def uat_state(msg):
+    """rollouts.check for a build message that says UAT is done, for the tag about it."""
+    b = parse_build(msg) if enabled() else None
+    return rollouts.check(b["repo"].split("/")[1], float(b["msg"]), b["v"]) if b and b["repo"] else None
+
+
+def _switching(b):
+    """Whether a build is through UAT but its services there are not."""
+    return b["stages"].get("uat-us") == "ok" and (uat_state(b["raw"]) or ("",))[0] == "run"
+
+
+def _known():
+    """The repos a service may be named after: the org's, and any seen in a build."""
+    with _lock:
+        built = {b["repo"].split("/")[1] for b in _recent.values() if b["repo"]}
+    try:
+        return built | {r.lower() for r in _repos()}
+    except requests.RequestException as e:
+        log.info("cards: repo names not listed: %s", e)
+        return built
+
+
+def _deploying(ts):
+    """The repos whose pipeline was building for UAT or deploying to it at `ts`."""
+    with _lock:
+        return {b["repo"].split("/")[1] for b in _recent.values()
+                if b["repo"] and "uat-us" in b["stages"] and float(b["msg"]) + MINUTE < ts
+                and (b["stages"]["uat-us"] == "run" or ts < b["v"] + 5)}
 
 
 def on_build(msg, channel=None):
@@ -713,24 +798,41 @@ def on_build(msg, channel=None):
             log.exception("cards: a build message failed")
 
 
-def _on_build(msg, channel):
-    global _channel
+def _remember(msg, channel):
+    """Keep a build message, for merges noticed after it and tags that have to wait.
+    None if it is something else, or an older edit delivered late."""
     b = parse_build(msg)
     if not b:
+        return None
+    b.update(channel=channel, raw=msg)
+    with _lock:
+        if b["v"] < _recent.get(b["msg"], b)["v"]:
+            return None
+        _recent[b["msg"]] = b
+        while len(_recent) > 500:
+            del _recent[min(_recent)]
+    return b
+
+
+def _on_build(msg, channel):
+    global _channel
+    repo = rollouts.note(msg, _known, _deploying)
+    if repo:
+        _on_rollout(repo, channel)
         return
-    b["channel"] = channel
+    b = _remember(msg, channel)
+    if not b:
+        return
     if channel and channel != _channel:
         _channel = channel
         try:
             kv.hset("prcards", "build_channel", channel)
         except requests.RequestException as e:
             log.info("build channel not saved: %s", e)
+    held = _switching(b)
+    if held:
+        _held[b["repo"].split("/")[1]] = time.time() + rollouts.GRACE + 1
     with _lock:
-        if b["v"] < _recent.get(b["msg"], b)["v"]:
-            return                         # an older edit, delivered late
-        _recent[b["msg"]] = b
-        while len(_recent) > 500:
-            del _recent[min(_recent)]
         cards = [c for (repo, _), c in _cards.items() if b["repo"] in (None, repo)]
     for card in cards:
         with card.lock:
@@ -740,8 +842,39 @@ def _on_build(msg, channel):
                     _show(card)
             elif b["repo"]:                # maybe this PR's merge is what started it
                 card.due = 0
-    if cards:
-        _wake.set()                        # their next look may be sooner now
+    if cards or held:
+        _wake.set()                        # the next look may be sooner now
+
+
+def _send_tag(b, channel):
+    """Tag a PR's followers under a build message. Each status is only ever sent once per
+    PR, so sending it round again is harmless."""
+    try:
+        _tag(b["raw"], channel)
+    except Exception:
+        log.exception("cards: a tag under a build message failed")
+
+
+def _on_rollout(repo, channel):
+    """A service of `repo` finished switching over on UAT, or failed to, or it is time to
+    look again: move the cards that wait for it, then send the tags that do."""
+    with _lock:
+        cards = [c for c in _cards.values() if c.s["repo"].lower() == repo and c.s["runs"]]
+        builds = [b for b in _recent.values() if (b["repo"] or "").endswith("/" + repo)
+                  and b["stages"].get("uat-us") == "ok" and time.time() - b["v"] < HOUR]
+    for card in cards:
+        with card.lock:
+            for run in card.s["runs"].values():
+                run["rollout"] = _rollout(repo, run)
+            _show(card)
+    waiting = [b for b in builds if _switching(b)]
+    if waiting:
+        _held[repo] = time.time() + rollouts.GRACE + 1
+    if cards or waiting:
+        _wake.set()
+    for b in builds:
+        if b not in waiting:
+            _send_tag(b, channel)
 
 
 # --- the background loop --------------------------------------------------------------
@@ -795,16 +928,27 @@ def _look(cards):
 
 
 def _sync_builds(window):
-    """Re-read recent build messages, for events lost while the bot was restarting."""
-    cursor = None
-    for _ in range(3):
+    """Re-read the build channel, for events lost while the bot was restarting, and send
+    the tags that got lost with them."""
+    messages, cursor = [], None
+    for _ in range(8):
         r = _client.conversations_history(channel=_channel, limit=200, cursor=cursor,
                                           oldest=f"{time.time() - window:.6f}")
-        for msg in reversed(r["messages"]):
-            on_build(msg, _channel)
+        messages += r["messages"]
         cursor = (r.get("response_metadata") or {}).get("next_cursor")
         if not cursor:
-            return
+            break
+    messages.reverse()                     # oldest first
+    for msg in messages:                   # which repos were deploying tells whose a service is,
+        _remember(msg, _channel)
+    for msg in messages:                   # and how the services did tells where a build is
+        rollouts.note(msg, _known, _deploying)
+    for msg in messages:
+        on_build(msg, _channel)
+    with _lock:
+        recent = [b for b in _recent.values() if time.time() - b["v"] < HOUR / 2]
+    for b in recent:
+        _send_tag(b, _channel)
 
 
 def _restore():
@@ -826,14 +970,17 @@ def _tick(synced):
     now = time.time()
     with _lock:
         cards = list(_cards.values())
-    # At startup for every card, since any of them may have been merged meanwhile.
-    if _channel and cards and now - synced > SYNC_EVERY and \
+    # At startup in any case: a PR may have been merged, or a tag missed, meanwhile.
+    if _channel and now - synced > SYNC_EVERY and \
             (not synced or any(c.s["gh"] and c.s["gh"]["state"] == "MERGED" for c in cards)):
         try:
             _sync_builds(2 * HOUR if synced else DAY)
         except Exception as e:
             log.warning("cards: couldn't re-read the build channel: %s", e)
         synced = now
+    for repo in [r for r, at in list(_held.items()) if at <= now]:
+        _held.pop(repo, None)
+        _on_rollout(repo, _channel)
     _look([c for c in cards if c.due <= now])
     return synced
 
@@ -854,19 +1001,20 @@ def _loop(client):
             log.exception("cards: a pass failed")
         _looked = now = time.time()
         with _lock:
-            due = min((c.due for c in _cards.values()), default=now + SYNC_EVERY)
+            due = min([*(c.due for c in _cards.values()), *_held.values()], default=now + SYNC_EVERY)
         _wake.wait(timeout=min(max(due - now, 1), SYNC_EVERY if restored else 2 * FAST))
         _wake.clear()
 
 
-def start(client, headers):
-    """Turn cards on and keep them current from a background thread. `headers` gives the
-    GitHub auth headers for {"owner", "repo"} (bot.gh_headers)."""
-    global _client, _headers, _looked
+def start(client, headers, repos, tag):
+    """Turn cards on and keep them current from a background thread. The rest comes from
+    bot.py: headers({"owner", "repo"}) are GitHub's auth headers, repos() the org's repo
+    names, and tag(msg, channel) tags a PR's followers under a build message."""
+    global _client, _headers, _repos, _tag, _looked
     if kv.backend() != "postgres":
         log.info("cards: off (they need the Postgres store)")
         return None
-    _client, _headers, _looked = client, headers, time.time()
+    _client, _headers, _repos, _tag, _looked = client, headers, repos, tag, time.time()
     t = threading.Thread(target=_loop, args=(client,), name="pr-cards", daemon=True)
     t.start()
     return t

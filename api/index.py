@@ -32,7 +32,8 @@ try:
     from slack_bolt.adapter.flask import SlackRequestHandler
 
     import cards
-    from bot import build_app, gh_headers, start_discovery_refresher
+    from bot import (DEFAULT_REPO_OWNER, build_app, gh_headers, list_org_repos,
+                     start_discovery_refresher, tag_followers)
 
     # Serverless (Vercel) must finish the work before replying, or the process is
     # frozen mid-way. A long-lived server sets PR_RAISER_ACK_FIRST=1: Slack gets its
@@ -47,7 +48,8 @@ try:
     if _warm:
         start_discovery_refresher(_warm)
     if ack_first:   # long-lived server only: live PR cards need their background thread
-        cards.start(bolt_app.client, gh_headers)
+        cards.start(bolt_app.client, gh_headers, lambda: list_org_repos(DEFAULT_REPO_OWNER),
+                    tag_followers(bolt_app.client))
     import dashboard
 except Exception:
     _init_error = traceback.format_exc()

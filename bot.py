@@ -747,6 +747,9 @@ def _build_pr_candidates(event):
     m = COMMIT_URL_RE.search(raw)
     if m:
         return [(m.group(1), m.group(2), m.group(3))]
+    b = cards.parse_build(event)
+    if b and b["repo"]:                   # the View Commit button names repo and commit
+        return [(*b["repo"].split("/"), b["sha"])]
     sha = _commit_sha_from_event(event)
     if not sha:
         return []
@@ -766,9 +769,14 @@ def _build_statuses(event):
     """[(headline, slug), ...] for completed stages worth reporting in this build
     message (a deploy that finished, or a failed build). Empty while in progress."""
     stages = {stage: emoji for emoji, stage in _STAGE_RE.findall(json.dumps(event).lower())}
+    b = cards.parse_build(event) or {"stages": {}}
+    # The edit that ticks off the last stage of a finished pipeline can get lost.
+    done = [x for x, r in b["stages"].items() if r == "ok" and x not in ("source", "build")]
+    stages = {**{f"deployto-{x}": "✅" for x in done}, **stages}
     out = []
     if stages.get("build") in _FAIL:
-        out.append((":x: Build failed", "build-failed"))
+        why = b.get("why")
+        out.append((":x: Build failed" + (f": {why}" if why else ""), "build-failed"))
     for stage, emoji in stages.items():
         m = re.match(r"deployto-([a-z]+)(?:-([a-z]+))?$", stage)
         if not m:
@@ -785,10 +793,29 @@ def _build_statuses(event):
     return out
 
 
+def _wait_for_uat(event, statuses):
+    """Hold "Deployed on UAT" back until the services there have switched over, or turn
+    it into what went wrong with them (rollouts.py). cards.py brings the message back
+    here when they are done."""
+    if not any(slug == "deployed-uat" for _, slug in statuses):
+        return statuses
+    result, _, release = cards.uat_state(event) or ("ok", None, None)
+    if result == "ok":
+        return statuses
+    rest = [(h, s) for h, s in statuses if s != "deployed-uat"]
+    return rest if result == "run" else rest + [(f":x: {cards.uat_failure(result, release)}", "deployfail-uat")]
+
+
+def tag_followers(client):
+    """tag(msg, channel) for cards.start: handle_build_notification outside an event."""
+    return lambda msg, channel: handle_build_notification(
+        msg, lambda **kw: client.chat_postMessage(channel=channel, **kw))
+
+
 def handle_build_notification(event, say, logger=None):
     """If a bot's build message reports a deploy/build outcome for a PR we opened,
     reply in-thread tagging the requester with that status — once per status."""
-    statuses = _build_statuses(event)
+    statuses = _wait_for_uat(event, _build_statuses(event))
     if not statuses:
         return  # nothing terminal to report yet (still building)
     branch = _pipeline_branch(event)  # only tag PRs targeting the branch deployed

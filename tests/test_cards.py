@@ -50,11 +50,16 @@ class Slack:
 def slack(monkeypatch):
     """Cards on, with a fake Slack, a settable clock and a store that remembers saves."""
     client = Slack()
-    client.now, client.saves = T0, []
+    client.now, client.saves, client.tags = T0, [], []
     monkeypatch.setattr(cards, "_client", client)
     monkeypatch.setattr(cards, "_headers", lambda p: {"Authorization": "Bearer t"})
     monkeypatch.setattr(cards, "_cards", {})
     monkeypatch.setattr(cards, "_recent", {})
+    monkeypatch.setattr(cards, "_held", {})
+    monkeypatch.setattr(cards, "_repos", lambda: ["Widgets", "widgets-admin", "gadgets"])
+    monkeypatch.setattr(cards, "_tag", lambda msg, channel: client.tags.extend(
+        h for h, _ in bot._wait_for_uat(msg, bot._build_statuses(msg))))
+    monkeypatch.setattr(cards.rollouts, "_releases", {})
     monkeypatch.setattr(cards, "_contained", {})
     monkeypatch.setattr(cards, "_channel", "CBUILDS")
     monkeypatch.setattr(cards, "_save", lambda card, active=True: client.saves.append(active))
@@ -77,6 +82,17 @@ def build(stages, state="STARTED", sha=SHA, pipe=UAT, ts=T0 + 100, edited=None, 
     if edited:
         msg["edited"] = {"ts": f"{edited:.6f}"}
     return msg
+
+
+STARTED, DONE = "Helm upgrade has started", "Helm upgrade succeeded"
+FAILED = "Helm upgrade failed: pre-upgrade hooks failed: timed out waiting for the condition"
+
+
+def service(name, says, at):
+    """What Flux says in the build channel about a service on UAT."""
+    return {"bot_id": "B9", "subtype": "bot_message", "ts": f"{at:.6f}", "text": "", "attachments": [
+        {"author_name": f"helmrelease/{name}.uat-us", "text": says, "fallback": says,
+         "fields": [{"title": "revision", "value": "1.0.7"}]}]}
 
 
 def check(name, conclusion="SUCCESS", required=False, started="2026-12-22T10:00:00Z", status="COMPLETED"):
@@ -317,6 +333,139 @@ def test_uat_from_merge_to_deployed(slack, monkeypatch):
     assert shown(slack) == ["Checks passed", "Approved by ann", "Merged by ann TIME", "Deployed on UAT TIME"]
     assert [b["action_id"] for b in slack.edits[-1]["blocks"][3]["elements"]] == ["pr_open"]   # nothing left to follow
     assert cards._cards == {} and slack.saves[-1] is False
+
+
+def uat(slack, stage, at, state="STARTED", **kw):
+    """The pipeline reports on its UAT step at `at`."""
+    slack.now = at
+    kw = {"ts": MERGED_AT + 9, **kw}
+    cards.on_build(build(f"Source:ok Build:ok DeployTo-uat-us:{stage}", state, edited=at, **kw), "CBUILDS")
+
+
+def says(slack, name, what, at):
+    slack.now = at
+    cards.on_build(service(name, what, at), "CBUILDS")
+
+
+DEPLOYED = ":white_check_mark: Deployed on UAT"
+
+
+def test_uat_waits_for_its_services(slack, monkeypatch):
+    s, t = merge(slack, monkeypatch), MERGED_AT + 200
+    uat(slack, "run", t)
+    says(slack, "widgets-api", STARTED, t + 10)
+    says(slack, "widgets-cron", STARTED, t + 20)
+    says(slack, "widgets-admin-api", STARTED, t + 20)       # another repo's, despite its name
+    uat(slack, "ok", t + 60, "SUCCEEDED")
+    assert rows(s)[-1] == (cards.WAIT, "Deploying to UAT") and slack.tags == []
+    says(slack, "widgets-api", DONE, t + 90)
+    assert rows(s)[-1] == (cards.WAIT, "Deploying to UAT") and slack.tags == [] and cards._cards
+    says(slack, "widgets-cron", DONE, t + 300)
+    assert shown(slack)[-1] == "Deployed on UAT TIME" and cards._cards == {}
+    assert s["runs"]["run-1"]["rollout"][1] == t + 300 and slack.tags == [DEPLOYED]
+
+
+def test_a_service_that_fails_to_update_means_not_deployed(slack, monkeypatch):
+    s, t = merge(slack, monkeypatch), MERGED_AT + 200
+    uat(slack, "run", t)
+    says(slack, "widgets-api", STARTED, t + 10)
+    says(slack, "widgets-cron", STARTED, t + 10)
+    uat(slack, "ok", t + 60, "SUCCEEDED")
+    says(slack, "widgets-cron", DONE, t + 70)
+    says(slack, "widgets-api", FAILED, t + 400)
+    failed = "Not on UAT: updating `widgets-api` failed"
+    assert rows(s)[-1] == (cards.BAD, failed) and slack.tags == [f":x: {failed}"] and cards._cards
+    says(slack, "widgets-api", "Helm rollback succeeded", t + 500)
+    says(slack, "widgets-api", f"reconciliation failed: {FAILED}", t + 501)
+    assert rows(s)[-1] == (cards.BAD, failed + " and was rolled back")
+    says(slack, "widgets-api", STARTED, t + 502)            # it is tried again by itself
+    look(slack)
+    says(slack, "widgets-api", DONE, t + 560)
+    assert shown(slack)[-1] == "Deployed on UAT TIME" and slack.tags[-1] == DEPLOYED and cards._cards == {}
+
+
+@pytest.mark.parametrize("starts", [True, False])
+def test_services_may_start_after_the_pipeline_is_done(slack, monkeypatch, starts):
+    says(slack, "widgets-api", STARTED, MERGED_AT - 900)     # an earlier deploy: the service is known
+    says(slack, "widgets-api", DONE, MERGED_AT - 800)
+    s, t = merge(slack, monkeypatch), MERGED_AT + 200
+    uat(slack, "ok", t, "SUCCEEDED")
+    assert rows(s)[-1] == (cards.WAIT, "Deploying to UAT") and list(cards._held) == ["widgets"]
+    if starts:
+        says(slack, "widgets-api", STARTED, t + 100)
+        slack.now = t + 122
+        cards._tick(slack.now)                              # time to look again: not done yet
+        assert slack.tags == [] and cards._held["widgets"] > slack.now
+        says(slack, "widgets-api", DONE, t + 160)
+    else:
+        slack.now = t + 122
+        cards._tick(slack.now)
+        assert cards._held == {}
+    assert shown(slack)[-1] == "Deployed on UAT TIME" and slack.tags == [DEPLOYED] and cards._cards == {}
+
+
+@pytest.mark.parametrize("others, waits", [(False, True), (True, False)])
+def test_a_service_named_differently_is_whoever_is_deploying(slack, monkeypatch, others, waits):
+    s, t = merge(slack, monkeypatch), MERGED_AT + 200
+    if others:
+        uat(slack, "run", t, repo="acme/gadgets", run="other", ts=MERGED_AT + 5, pipe="pipeline-shop-gadgets-uat")
+    uat(slack, "run", t)
+    says(slack, "thumbnailer", STARTED, t + 10)
+    uat(slack, "ok", t + 60, "SUCCEEDED")
+    assert rows(s)[-1][1] == ("Deploying to UAT" if waits else "Deployed on UAT TIME")
+    if waits:
+        says(slack, "thumbnailer", DONE, t + 90)
+        assert shown(slack)[-1] == "Deployed on UAT TIME" and slack.tags == [DEPLOYED]
+
+
+def test_after_a_restart_the_services_are_read_before_the_builds(slack, monkeypatch):
+    s, t = merge(slack, monkeypatch), MERGED_AT + 200
+    slack.now = t + 80
+    history = [service("thumbnailer", STARTED, t + 12), service("widgets-api", STARTED, t + 10),      # newest first
+               build("Source:ok Build:ok DeployTo-uat-us:ok", "SUCCEEDED", ts=MERGED_AT + 9, edited=t + 60)]
+    slack.conversations_history = lambda **kw: {"messages": history}
+    cards._tick(0.0)
+    assert rows(s)[-1] == (cards.WAIT, "Deploying to UAT") and slack.tags == []
+    says(slack, "widgets-api", DONE, t + 90)
+    assert slack.tags == []
+    says(slack, "thumbnailer", DONE, t + 95)
+    assert shown(slack)[-1] == "Deployed on UAT TIME" and slack.tags == [DEPLOYED]
+
+
+def test_a_tag_lost_in_a_restart_is_sent_and_one_that_fails_stops_nothing(slack, monkeypatch):
+    slack.now = T0 + 900
+    slack.conversations_history = lambda **kw: {"messages": [
+        build("Source:ok Build:ok DeployTo-uat-us:ok", "SUCCEEDED", ts=T0 + 100, edited=T0 + 600, run="a"),
+        build("Source:ok Build:fail", "FAILED", ts=T0 + 90, edited=T0 + 500, run="b"),
+        build("Source:ok Build:fail", "FAILED", ts=T0 - 5000, edited=T0 - 4000, run="old")]}
+    sent = []
+
+    def tag(msg, channel):
+        sent.append((msg["attachments"][0]["footer"], channel))
+        raise SlackApiError("no", {"error": "ratelimited"})
+    monkeypatch.setattr(cards, "_tag", tag)
+    cards._tick(0.0)
+    assert sorted(sent) == [("a", "CBUILDS"), ("b", "CBUILDS")]
+
+
+@pytest.mark.parametrize("context, phase, why", [
+    ("COMMAND_EXECUTION_ERROR: Error while installing runtimes.", "DOWNLOAD_SOURCE", "install its runtimes"),
+    ("COMMAND_EXECUTION_ERROR: Error while executing command: wget -q https://x.test/tool. Reason: exit status 8",
+     "INSTALL", "build tool couldn't be downloaded"),
+    (None, "PROVISIONING", "couldn't be set up"),
+    ("COMMAND_EXECUTION_ERROR: Error while executing command: make images. Reason: exit status 1", "POST_BUILD", None),
+    (None, "BUILD", None),
+])
+def test_a_build_that_never_got_to_the_code_says_so(slack, monkeypatch, context, phase, why):
+    s = merge(slack, monkeypatch)
+    msg = build("Source:ok Build:fail", "FAILED", ts=MERGED_AT + 9, edited=slack.now, extra=[
+        ("Build", f":white_check_mark: QUEUED (1.0)\n:x: {phase} (20.0)"), *([("Build Context", context)] if context else [])])
+    cards.on_build(msg)
+    headline = bot._build_statuses(msg)[0][0]
+    if why:
+        assert why in rows(s)[-1][1] and why in headline and headline.endswith("before it got to the code")
+    else:
+        assert rows(s)[-1] == (cards.BAD, "Build failed") and headline == ":x: Build failed"
 
 
 def test_staging_then_live(slack, monkeypatch):
@@ -618,11 +767,12 @@ def test_the_loop_itself(slack, monkeypatch):
     monkeypatch.undo()                                     # back to a real clock for this one
     down = MagicMock(side_effect=cards.kv.KVError("down"))
     for name, value in dict(_client=None, _headers=lambda p: {"Authorization": "t"}, _cards={}, _recent={},
-                            _channel=None, fetch=lambda h, prs: [node([check("test")])]).items():
+                            _held={}, _repos=None, _tag=None, _channel=None,
+                            fetch=lambda h, prs: [node([check("test")])]).items():
         monkeypatch.setattr(cards, name, value)
     monkeypatch.setattr(cards.kv, "backend", lambda: "postgres")
     monkeypatch.setattr(cards.kv, "pg", down)
-    thread = cards.start(slack, lambda p: {"Authorization": "t"})
+    thread = cards.start(slack, lambda p: {"Authorization": "t"}, lambda: ["widgets"], lambda msg, channel: None)
     try:
         assert cards.post(slack, "C1", P, PR, "x")
         deadline = time.monotonic() + 5
@@ -637,7 +787,7 @@ def test_the_loop_itself(slack, monkeypatch):
 
 
 def test_off_without_postgres(monkeypatch):
-    assert cards.start(MagicMock(), bot.gh_headers) is None
+    assert cards.start(MagicMock(), bot.gh_headers, list, print) is None
     assert not cards.enabled() and cards.status() == {"on": False}
     assert cards.post(MagicMock(), "C1", P, PR, "x") is False
     cards.on_build(build("Build:ok"))                      # quietly ignored

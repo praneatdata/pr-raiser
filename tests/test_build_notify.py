@@ -52,6 +52,20 @@ def test_status_prod_us_wins_over_uk():
     assert bot._build_statuses(ev) == [(":white_check_mark: Deployed on Live", "deployed-prod")]
 
 
+def test_status_of_a_finished_pipeline_whose_last_tick_got_lost():
+    ev = _event(stages="DeployTo-prod-us")
+    assert bot._build_statuses(ev) == [(":white_check_mark: Deployed on Live", "deployed-prod")]
+    ev["attachments"][0]["fields"][0]["value"] = "STARTED"
+    assert bot._build_statuses(ev) == []
+
+
+def test_the_view_commit_button_names_repo_and_commit():
+    ev = _event()
+    ev["attachments"][0]["actions"] = [{"url": f"https://aws.test/?FullRepositoryId=acme/widgets&Commit={'a' * 40}"}]
+    with patch.object(bot, "list_org_repos", side_effect=AssertionError("no guessing needed")):
+        assert bot._build_pr_candidates(ev) == [("acme", "widgets", "a" * 40)]
+
+
 def test_status_build_failed():
     ev = _event(stages=":x: Build")
     assert bot._build_statuses(ev) == [(":x: Build failed", "build-failed")]

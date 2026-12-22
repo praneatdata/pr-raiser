@@ -34,7 +34,7 @@ pr-raiser: @you your PR #482 — ✅ Deployed on UAT
 | **Cross-fork PRs** | `forkowner:branch` and `forkowner:repo:branch` heads work. |
 | **Smart titles** | A single-commit PR is titled after that commit's subject (like GitHub does); multi-commit PRs fall back to `head-owner:head → base`. |
 | **Approver DMs** | @mention teammates and each gets a DM with the PR link and who asked. |
-| **Deploy tracking** | Tags you in-thread in #code-builds on ✅ Deployed on UAT / Staging / Live and ❌ Build failed. |
+| **Deploy tracking** | Tags you in-thread in #code-builds on ✅ Deployed on UAT / Staging / Live and ❌ Build failed. UAT is only announced once its services really run the new version. |
 | **Deploy notes** | Attach a message ("run the SSO regression once this is live") delivered to a teammate when the PR reaches each stage. |
 | **Monthly leaderboard** | Posted automatically on the 1st: who raised how many PRs last month, plus all-time totals. |
 | **Multi-token GitHub access** | Uses several GitHub accounts' tokens and figures out which one can see which repo. |
@@ -92,6 +92,10 @@ Newest first.
 - **Live PR card** (Dec 2026) — the reply to a compare link, `/pr` or the form is one
   message per PR that keeps itself up to date until the PR is on UAT or Live. See
   [The live card](#the-live-card).
+- **Deploy status you can trust** (Dec 2026) — the pipeline calls UAT done when it hands
+  the new version to the cluster, often minutes before the services have switched over.
+  "Deployed on UAT" now waits for them, and says so when one fails to update or is rolled
+  back. A build that failed before it got to the code says that too.
 - **One-round-trip `/track`** (Aug 2026) — `/track` now does a single KV write
   and no GitHub read at all, so it comfortably beats Slack's 3-second command
   deadline on a cold serverless start.
@@ -145,7 +149,7 @@ Newest first.
 | Checks | Checks running (2 of 5 done) · 2 checks failed: lint, test (required) |
 | Approval | Waiting for 2 approvals · Approved by ann, 1 more needed · Changes requested by bo |
 | Merge | Has conflicts with `uat` · Needs the latest `master` before it can merge · Ready to merge · Merged by ann today at 14:02 |
-| UAT | Building for UAT · Deploying to UAT · Deployed on UAT today at 14:20 · Deploy to UAT failed |
+| UAT | Building for UAT · Deploying to UAT · Deployed on UAT today at 14:20 · Deploy to UAT failed · Not on UAT: updating `widgets-api` failed and was rolled back · Build failed: the build server couldn't install its runtimes, before it got to the code |
 | Staging, Live | Deployed on Staging · Queued for Live behind an earlier release · Waiting for approval to go Live · Going Live: UK is done, US is next · Live today at 15:10 · Not Live: nobody approved the release within 7 days |
 
 - **GitHub** is polled with the bot's own tokens, one GraphQL call per token: every 15 s
@@ -155,6 +159,11 @@ Newest first.
   takes over the pipeline, its deploy counts for this PR once GitHub confirms that it
   contains the merge commit. After a restart the bot re-reads the last day of
   #code-builds, so nothing is missed.
+- **UAT** counts once the repo's services there have switched over: Flux says in
+  #code-builds when each one starts, finishes or fails. A service belongs to the repo it
+  is named after (`widgets-api` → `widgets`), or else to the only repo deploying at that
+  moment. A service known from an earlier deploy gets 2 minutes to start, and one that
+  never reports back is let go after 30.
 - A card stops updating once the PR is deployed or closed, 15 days after a merge, or
   after 30 days without a change. Edits don't notify anyone; the tags in #code-builds do.
 - Cards need the Postgres store and a long-lived server (`PR_RAISER_ACK_FIRST=1`, or
@@ -169,6 +178,7 @@ Slack ──▶ /slack/events ──▶ api/index.py (Flask under gunicorn)
                                  │
                                  ├─▶ bot.py       compare links, /pr, /track, modal
                                  ├─▶ cards.py     the live PR cards: GitHub polling, build messages, edits
+                                 ├─▶ rollouts.py  have the services on UAT switched over?
                                  ├─▶ kv.py        Postgres (DATABASE_URL) — watchers, dedup, tallies
                                  ├─▶ events.py    pipeline history (raised, build and deploy stages)
                                  ├─▶ dashboard.py public dashboard data: names and counts only
@@ -179,6 +189,7 @@ Slack ──▶ /slack/events ──▶ api/index.py (Flask under gunicorn)
 |---|---|
 | [bot.py](bot.py) | All bot logic, host-agnostic — parsing, GitHub calls, Slack handlers. |
 | [cards.py](cards.py) | The live PR card: what it says, and the background thread that keeps it current. |
+| [rollouts.py](rollouts.py) | When the services on UAT have switched over, from Flux's messages. |
 | [api/index.py](api/index.py) | HTTP entry point: Slack's events, the dashboard, `/debug` and `/cron/leaderboard`. |
 | [socket_mode.py](socket_mode.py) | Socket Mode entry point for local dev / Docker (no public URL needed). |
 | [kv.py](kv.py) | The store: Postgres. The older Upstash client is still behind the same functions. |

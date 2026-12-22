@@ -7,6 +7,7 @@ throwaway schema. Skipped otherwise.
 import json
 import os
 import threading
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -245,8 +246,9 @@ def cards_on(monkeypatch):
         chat_getPermalink=lambda **kw: {"permalink": "https://slack.test/x"})
     slack.chat_update = lambda **kw: slack.edits.append(kw)
     for name, value in dict(_client=slack, _headers=lambda p: {"Authorization": "t"}, _cards={}, _recent={},
-                            _channel=None).items():
+                            _held={}, _repos=lambda: ["Widgets"], _tag=bot.tag_followers(slack), _channel=None).items():
         monkeypatch.setattr(cards, name, value)
+    monkeypatch.setattr(cards.rollouts, "_releases", {})
     return SimpleNamespace(cards=cards, slack=slack)
 
 
@@ -305,8 +307,34 @@ def test_the_build_channel_is_remembered(cards_on):
 def test_start_turns_cards_on(cards_on, monkeypatch):
     cards = cards_on.cards
     monkeypatch.setattr(cards, "_loop", lambda client: None)
-    assert cards.start(cards_on.slack, bot.gh_headers) is not None
+    assert cards.start(cards_on.slack, bot.gh_headers, list, print) is not None
     assert cards.status()["on"] is True and cards.status()["updating"] == 0
+
+
+def test_a_uat_tag_waits_for_the_services_and_is_sent_once(cards_on, monkeypatch):
+    cards, now = cards_on.cards, time.time()
+    posts = []
+    cards_on.slack.chat_postMessage = lambda **kw: posts.append(kw)
+    monkeypatch.setattr(bot, "find_pr_for_commit", lambda *a: {"number": 7, "html_url": "https://gh.test/7", "body": ""})
+    bot.kv_add_watchers("acme", "widgets", 7, {"U1": ""})
+
+    def service(says, at):
+        return {"ts": f"{at:.6f}", "bot_id": "B9", "attachments": [
+            {"author_name": "helmrelease/widgets-api.uat-us", "text": f"Helm upgrade {says}"}]}
+    built = {"ts": f"{now - 300:.6f}", "edited": {"ts": f"{now - 60:.6f}"}, "bot_id": "B1", "attachments": [
+        {"footer": "run-1", "actions": [{"url": f"https://aws.test/?FullRepositoryId=Acme/Widgets&Commit={'a' * 40}"}],
+         "fields": [{"title": "pipeline-shop-widgets-uat", "value": "SUCCEEDED"},
+                    {"title": "Stages", "value": ":white_check_mark: Build\t:white_check_mark: DeployTo-uat-us"}]}]}
+    for event in (service("has started", now - 90), built):
+        bot.handle_message({**event, "channel": "CB", "subtype": "bot_message"}, say=None)
+    assert posts == []
+    done = service("succeeded", now - 5)
+    bot.handle_message({**done, "channel": "CB", "subtype": "bot_message"}, say=None)
+    cards_on.slack.conversations_history = lambda **kw: {"messages": [done, built]}
+    cards._sync_builds(3600)
+    assert [(p["channel"], p["thread_ts"], p["text"].split(" — ")[1]) for p in posts] == \
+        [("CB", built["ts"], ":white_check_mark: Deployed on UAT")]
+    assert kv.pg("SELECT stage FROM {s}.pr_events", fetch="all") == [("deployed-uat",)]
 
 
 def test_unfollow_removes_one_watcher():
