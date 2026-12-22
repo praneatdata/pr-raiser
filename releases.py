@@ -87,7 +87,7 @@ def _entry(e, prs):
         head = f"{repo}, {cards.when(e['at'])}: {cards.link(link, e['what'].replace('Not Live: ', ''))}"
     else:
         head = f"{repo}: " + (cards.link(link, "expires") + f" {cards.when(e['at'])}" if e["at"] else
-                              cards.link(link, e["what"]))
+                              f"{cards.link(link, e['what'])}, last update {cards.when(run['v'])}")
     named = [prs[c] for c in e["commits"] if c in prs]
     lines = [f"{cards.link(p['url'], '#%s' % p['number'])} {cards.esc(p['title'][:70])}" for p in named[:PRS]]
     more = len(e["commits"]) - len(lines)
@@ -103,11 +103,15 @@ def overview(now):
     """The list as Slack text."""
     runs, complete = cards.runs()
     found = stuck(runs, now)
-    waiting, failed = [e for e in found if not e["bad"]][:SHOWN], [e for e in found if e["bad"]][:SHOWN]
-    prs = pull_requests([c for e in waiting + failed for c in e["commits"][:PRS]])
+    failed = [e for e in found if e["bad"]][:SHOWN]
+    waiting = [e for e in found if e["at"] and not e["bad"]][:SHOWN]
+    quiet = [e for e in found if not e["at"]][:SHOWN]          # their messages stopped changing half-way
+    prs = pull_requests([c for e in waiting + quiet + failed for c in e["commits"][:PRS]])
     parts = []
     if waiting:
         parts.append("*Waiting for approval to go Live*\n" + "\n".join(_entry(e, prs) for e in waiting))
+    if quiet:
+        parts.append("*Stuck on the way to Live*\n" + "\n".join(_entry(e, prs) for e in quiet))
     if failed:
         parts.append("*Didn't go Live*\n" + "\n".join(_entry(e, prs) for e in failed))
     if not parts:

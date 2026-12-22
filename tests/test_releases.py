@@ -86,6 +86,14 @@ def test_track_alone_lists_it(slack, monkeypatch):  # noqa: F811
         "• *gadgets*, TIME: the release was rejected, or its deploy failed")
 
 
+def test_a_release_that_went_quiet_is_not_waiting_for_approval(slack, monkeypatch):  # noqa: F811
+    monkeypatch.setattr(requests, "post", answer)
+    monkeypatch.setattr(cards, "_history_read", True)
+    feed(build("Source:ok Build:ok DeployTo-prod-us:run", sha=sha("c"), pipe=PROD, ts=T0 + 300, edited=T0 + 900, run="c"))
+    assert plain(releases.overview(T0 + DAY)) == (
+        "*Stuck on the way to Live*\n• *widgets*: Going Live, last update TIME\n      #7 Fix &lt;7&gt;")
+
+
 def test_nothing_stuck_and_a_bot_that_just_started(slack, monkeypatch):  # noqa: F811
     assert "Nothing is stuck" in releases.overview(T0) and "Ask again in a minute" in releases.overview(T0)
     monkeypatch.setattr(cards, "_history_read", True)
