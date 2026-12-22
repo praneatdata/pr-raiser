@@ -51,7 +51,8 @@ SYNC_EVERY = 10 * MINUTE     # re-read the build channel, in case an event was l
 BATCH = 20                   # PRs per GraphQL call
 
 OK, WAIT, BAD = ":white_check_mark:", ":hourglass_flowing_sand:", ":x:"
-TODO, SKIP, STOP, NEXT = ":white_circle:", ":heavy_minus_sign:", ":no_entry_sign:", ":arrow_right:"
+TODO, SKIP, STOP = ":white_circle:", ":heavy_minus_sign:", ":no_entry_sign:"
+NEXT, PART = ":arrow_right:", ":link:"
 
 FOLLOW_ACTION, UNFOLLOW_ACTION, OPEN_ACTION = "pr_follow", "pr_unfollow", "pr_open"
 TESTER_ACTION, RAISE_ACTION = "pr_tester", "pr_raise_live"
@@ -578,7 +579,22 @@ def finished(s, now):
             (run["state"] == "SUCCEEDED" and "uat-us" not in run["stages"])
     else:
         deployed = now - s["noticed"] > BUILD_GRACE
-    return since > DEPLOY_LIMIT or bool(deployed and _checks_over(s, now))
+    waits = (s.get("also") or {}).get("not")       # for the same change in other repos
+    return since > DEPLOY_LIMIT or bool(deployed and _checks_over(s, now) and not waits)
+
+
+def _change_row(s):
+    """In how many of its repos a change is where this PR goes: the other repos as
+    changes.py last found them, this one as the card has it."""
+    also, uat = s.get("also"), s["base"].lower() == "uat"
+    if not also:
+        return []
+    there, of = also["of"] - len(also["not"]) + bool(_first(s, "uat" if uat else "prod")[0]), also["of"] + 1
+    missing = [link(url, esc(repo)) for repo, url in also["not"]]
+    if len(missing) > 3:
+        missing = missing[:2] + [f"{len(missing) - 2} more"]
+    return [(PART, f"This change is {'on UAT' if uat else 'Live'} in {'all' if there == of else f'{there} of'} {of} repos"
+                   + (f", not yet in {_join(missing)}" if missing else ""))]
 
 
 def raise_button(s):
@@ -595,6 +611,7 @@ def render(s, now):
     rows = [_checks_row(s, now), _approval_row(s), _merge_row(s, now), *_deploy_rows(s, now)]
     if s.get("next"):
         rows.append((NEXT, f"Raised for `{esc(s['next']['into'])}` as {link(s['next']['url'], 'PR #%s' % s['next']['number'])}"))
+    rows += _change_row(s)
     over = finished(s, now)
     about = f"`{esc(s['repo'])}`  `{esc(s['head'])}` into `{esc(s['base'])}`"
     if s["by"]:
@@ -728,6 +745,12 @@ def load(owner, repo, number):
     """State of a PR's card, also of one that has stopped updating. None without a card."""
     card = _card(owner, repo, number)
     return card.s if card else None
+
+
+def updating():
+    """State of every card that is still updating."""
+    with _lock:
+        return [card.s for card in _cards.values()]
 
 
 def recent(owner, repo):

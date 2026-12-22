@@ -103,7 +103,7 @@ def test_track_with_a_typo_still_shows_how_to_use_it(slack, monkeypatch, cards_o
     if not cards_on:
         monkeypatch.setattr(cards, "_client", None)
     respond = MagicMock()
-    bot.handle_track_command(MagicMock(), {"text": "nonsense" if cards_on else "", "user_id": "U1"}, respond)
+    bot.handle_track_command(MagicMock(), {"text": "what is this" if cards_on else "", "user_id": "U1"}, respond)
     assert "Usage" in respond.call_args.args[0]
 
 

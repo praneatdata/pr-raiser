@@ -30,6 +30,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)s  %(me
 log = logging.getLogger("pr-raiser")
 
 import cards
+import changes
 import events
 import handoff
 import kv
@@ -59,6 +60,11 @@ def _auth_headers(token):
         "Accept": "application/vnd.github+json",
         "X-GitHub-Api-Version": "2022-11-28",
     }
+
+
+def every_gh_headers():
+    """Auth headers of every token there is, for a search: each token sees other repos."""
+    return [_auth_headers(os.environ[name]) for name in token_env_names()]
 
 
 def token_env_names():
@@ -826,6 +832,12 @@ def taggers(client):
     return lambda msg, channel: handle_build_notification(msg, say(channel)), tag_card_pr
 
 
+def start_cards(client):
+    """Turn on the live PR cards and their background threads (long-lived server only)."""
+    if cards.start(client, gh_headers, lambda: list_org_repos(DEFAULT_REPO_OWNER), *taggers(client)):
+        changes.start(DEFAULT_REPO_OWNER, every_gh_headers)
+
+
 def handle_build_notification(event, say, logger=None):
     """If a bot's build message reports a deploy/build outcome for a PR we opened,
     reply in-thread tagging the requester with that status — once per status."""
@@ -1270,7 +1282,8 @@ PR_REF_RE = re.compile(r"([\w.-]+)/([\w.-]+)[#\s]+(\d+)")
 
 
 def handle_track_command(ack, command, respond, context=None, logger=None):
-    """`/track` alone lists what is stuck on the way to Live (releases.py).
+    """`/track` alone lists what is stuck on the way to Live (releases.py), and
+    `/track <branch>` shows how far a change is in each of its repos (changes.py).
 
     `/track <PR> [@people] [| message]` — record watchers for a PR so the caller
     (and anyone @mentioned) get the same #code-builds build/deploy tags, even for
@@ -1286,9 +1299,13 @@ def handle_track_command(ack, command, respond, context=None, logger=None):
     head = parts[0]
     note = parts[1] if len(parts) > 1 and parts[1] else None
     m = PR_URL_RE.search(head) or PR_REF_RE.search(head)
+    if not m and cards.enabled() and changes.NAME_RE.fullmatch(head):
+        respond(text=changes.overview(head, time.time()), unfurl_links=False)
+        return
     if not m:
         respond(":warning: Usage: `/track <pull-request link> [@teammates] [| message]`  "
-                "(or `/track owner/repo 123`). On its own, `/track` lists the releases waiting to go Live.")
+                "(or `/track owner/repo 123`). `/track <branch name>` shows how far a change is in each repo, "
+                "and `/track` on its own lists the releases waiting to go Live.")
         return
     owner, repo, number = m.group(1), m.group(2), m.group(3)
     bot_id = (context or {}).get("bot_user_id")

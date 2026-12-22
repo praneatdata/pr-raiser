@@ -79,11 +79,18 @@ deploy** field.
 /track owner/repo 1234
 /track <pr-link> @teammate
 /track <pr-link> @teammate | run the SSO regression once this is live
+/track checkout-v2
+/track
 ```
 
 You (and anyone you @mention) get tagged in #code-builds as that PR builds and
 deploys. Tracking is stored in a KV store keyed by `owner/repo#number`, so it
 needs no write access to the repo.
+
+`/track` **with a branch name** shows how far a change is in every repo it touches: "Live in
+2 of 4 repos", and for each of the others whether it waits for approval, failed, isn't
+merged or was never raised for Live. It finds every PR of the last two weeks whose branch
+has that name, with or without `-uat` or `-master`, no matter who raised it. Only you see it.
 
 `/track` **on its own** lists what is stuck on the way to Live: releases waiting for
 approval, soonest to expire first, and the ones that didn't get there. Only you see it.
@@ -94,6 +101,8 @@ approval, soonest to expire first, and the ones that didn't get there. Only you 
 
 Newest first.
 
+- **One change, several repos** (Dec 2026) — `/track <branch name>` shows how far it is in
+  each repo, and the cards of its PRs say "Live in 2 of 4 repos" and which are missing.
 - **Raise master PR** (Dec 2026) — a button on the card of a PR that was merged into `uat`.
   It finds the branch for Live and opens the `/pr` form filled in. See
   [From UAT to Live](#from-uat-to-live).
@@ -199,6 +208,13 @@ Testers are only tagged in #code-builds, so they need to be in that channel.
 
 ---
 
+### One change, several repos
+
+When PRs in other repos have a branch of the same name, the card gets a line like "This
+change is Live in 2 of 4 repos, not yet in shop-ui and shop-api". It is looked up every 10
+minutes, every 2 for new PRs, and the card keeps updating until the other repos are there
+too. Names that say little, such as `fixes` or `feat/new`, are not matched across repos.
+
 ### From UAT to Live
 
 Once a PR is merged into `uat`, its card has a **Raise master PR** button. So does the
@@ -221,6 +237,7 @@ Slack ──▶ /slack/events ──▶ api/index.py (Flask under gunicorn)
                                  ├─▶ bot.py       compare links, /pr, /track, modal
                                  ├─▶ cards.py     the live PR cards: GitHub polling, build messages, edits
                                  ├─▶ handoff.py   testers: who is asked after a deploy, and the answer
+                                 ├─▶ changes.py   one change in several repos: how far is each?
                                  ├─▶ promote.py   from UAT to Live: finds the branch, links the two PRs
                                  ├─▶ releases.py  what is stuck between Staging and Live (/track alone)
                                  ├─▶ rollouts.py  have the services on UAT switched over?
@@ -235,6 +252,7 @@ Slack ──▶ /slack/events ──▶ api/index.py (Flask under gunicorn)
 | [bot.py](bot.py) | All bot logic, host-agnostic — parsing, GitHub calls, Slack handlers. |
 | [cards.py](cards.py) | The live PR card: what it says, and the background thread that keeps it current. |
 | [handoff.py](handoff.py) | Testers: the form, the request under a deploy, and the answer. |
+| [changes.py](changes.py) | `/track <branch>` and the line on the cards about the same change in other repos. |
 | [promote.py](promote.py) | "Raise master PR": which branch and PR go with a UAT PR, and linking their cards. |
 | [releases.py](releases.py) | The list behind `/track` on its own: releases waiting for approval or not Live. |
 | [rollouts.py](rollouts.py) | When the services on UAT have switched over, from Flux's messages. |
