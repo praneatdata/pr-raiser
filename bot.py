@@ -33,6 +33,7 @@ import cards
 import events
 import handoff
 import kv
+import releases
 from approvers import APPROVERS
 from repo_tokens import TOKEN_ENV_VARS
 
@@ -807,10 +808,16 @@ def _wait_for_uat(event, statuses):
     return rest if result == "run" else rest + [(f":x: {cards.uat_failure(result, release)}", "deployfail-uat")]
 
 
-def tag_followers(client):
-    """tag(msg, channel) for cards.start: handle_build_notification outside an event."""
-    return lambda msg, channel: handle_build_notification(
-        msg, lambda **kw: client.chat_postMessage(channel=channel, **kw))
+def taggers(client):
+    """(tag, tag_pr) for cards.start: the followers of the PR a build message is about,
+    and those of a PR with a card."""
+    def say(channel):
+        return lambda **kw: client.chat_postMessage(channel=channel, **kw)
+
+    def tag_card_pr(s, headline, slug, channel, ts):
+        tag_pr(s["owner"], s["repo"], {"number": s["number"], "html_url": s["url"], "title": s["title"]},
+               [(headline, slug)], say(channel), ts)
+    return lambda msg, channel: handle_build_notification(msg, say(channel)), tag_card_pr
 
 
 def handle_build_notification(event, say, logger=None):
@@ -825,68 +832,72 @@ def handle_build_notification(event, say, logger=None):
             pr = find_pr_for_commit(owner, repo, sha, branch)
             if not pr:
                 continue
-            body = fetch_pr_body(owner, repo, pr)
-            number = pr["number"]
-            # Pipeline history for the dashboard, for every PR the pipeline
-            # reports (watched or not); kept once per PR and stage.
-            for _, slug in statuses:
-                events.stage_reached(owner, repo, number, slug)
-            watchers = watcher_notes(body)  # legacy body markers (PRs opened pre-KV)
-            kv_on = kv.kv_available()
-            if kv_on:  # primary source: the KV store (works without repo write)
-                for uid, note in kv_get_watchers(owner, repo, number).items():
-                    if uid not in watchers or (note and not watchers[uid]):
-                        watchers[uid] = note
-            # Whoever tests the PR is asked to once it is deployed (handoff.py).
-            ref = f"{owner}/{repo}#{number}"
-            env = next((s[len("deployed-"):] for _, s in reversed(statuses) if s.startswith("deployed-")), None)
-            hand = handoff.get(ref) if kv_on and env in ENV_LABELS else None
-            testers = hand["who"] if hand and env not in hand["asked"] else []
-            if not watchers and not testers:
-                log.info("build-notif: PR #%s in %s/%s has no watchers",
-                         number, owner, repo)
-                return
-            # Claim each status BEFORE posting: BuildBot edits its message and
-            # Slack retries, so invocations overlap — a read-then-write dedup let
-            # both post the same status twice.
-            fresh = []
-            for h, s in statuses:
-                if f"{NOTIFIED_MARKER}:{s}" in body:
-                    continue  # already reported via a legacy body marker
-                if kv_on and not kv_claim_status(owner, repo, number, s):
-                    continue  # another invocation claimed it first
-                fresh.append((h, s))
-            if not fresh:
-                return  # every status here already reported for this PR
-            fresh_slugs = [s for _, s in fresh]
-            summary = "  ".join(h for h, _ in fresh)
-            mentions = " ".join(f"<@{u}>" for u in watchers)
-            text = (f"{mentions} your" if watchers else "") + f" PR <{pr['html_url']}|#{number}> — {summary}"
-            for uid, note in watchers.items():
-                if note:
-                    text += f"\n> <@{uid}>: {note}"
-            text = text.strip()
-            ask = testers and f"deployed-{env}" in fresh_slugs
-            if ask:
-                text += "\n" + handoff.request(testers, pr.get("title"), hand["note"])
-            try:
-                sent = say(text=text, thread_ts=event.get("ts"),
-                           **({"blocks": handoff.blocks(text, ref, env), "unfurl_links": False} if ask else {}))
-            except Exception:
-                if kv_on:  # couldn't tell anyone — let a later message retry
-                    kv_release_status(owner, repo, number, fresh_slugs)
-                raise
-            if kv_on:
-                # The claim is already written; bound how long it survives now
-                # that we know whether this PR can deploy any further.
-                kv_expire_notified(owner, repo, number, fresh_slugs)
-                if ask:
-                    handoff.asked(ref, env, testers, sent, text)
-            else:
-                mark_pr_notified(owner, repo, pr, body, fresh_slugs)
+            tag_pr(owner, repo, pr, statuses, say, event.get("ts"), fetch_pr_body(owner, repo, pr))
             return
     except requests.RequestException as e:
         (logger or log).warning("build-notif failed: %s", e)
+
+
+def tag_pr(owner, repo, pr, statuses, say, thread_ts, body=""):
+    """Tag a PR's followers about `statuses` [(headline, slug), ...] in a thread, each once
+    per PR whoever calls first, and ask its testers to test a deploy (handoff.py). `body`
+    is the PR's: hidden markers there name the followers of PRs opened before the store."""
+    number = pr["number"]
+    # Pipeline history for the dashboard, for every PR the pipeline
+    # reports (watched or not); kept once per PR and stage.
+    for _, slug in statuses:
+        if slug.startswith(("build-", "deployed-", "deployfail-")):
+            events.stage_reached(owner, repo, number, slug)
+    watchers = watcher_notes(body)  # legacy body markers (PRs opened pre-KV)
+    kv_on = kv.kv_available()
+    if kv_on:  # primary source: the KV store (works without repo write)
+        for uid, note in kv_get_watchers(owner, repo, number).items():
+            if uid not in watchers or (note and not watchers[uid]):
+                watchers[uid] = note
+    ref = f"{owner}/{repo}#{number}"
+    env = next((s[len("deployed-"):] for _, s in reversed(statuses) if s.startswith("deployed-")), None)
+    hand = handoff.get(ref) if kv_on and env in ENV_LABELS else None
+    testers = hand["who"] if hand and env not in hand["asked"] else []
+    if not watchers and not testers:
+        log.info("build-notif: PR #%s in %s/%s has no watchers", number, owner, repo)
+        return
+    # Claim each status BEFORE posting: BuildBot edits its message and
+    # Slack retries, so invocations overlap — a read-then-write dedup let
+    # both post the same status twice.
+    fresh = []
+    for h, s in statuses:
+        if f"{NOTIFIED_MARKER}:{s}" in body:
+            continue  # already reported via a legacy body marker
+        if kv_on and not kv_claim_status(owner, repo, number, s):
+            continue  # another invocation claimed it first
+        fresh.append((h, s))
+    if not fresh:
+        return  # every status here already reported for this PR
+    fresh_slugs = [s for _, s in fresh]
+    summary = "  ".join(h for h, _ in fresh)
+    mentions = " ".join(f"<@{u}>" for u in watchers)
+    text = (f"{mentions} your " if watchers else "") + f"PR <{pr['html_url']}|#{number}> — {summary}"
+    for uid, note in watchers.items():
+        if note:
+            text += f"\n> <@{uid}>: {note}"
+    ask = testers and f"deployed-{env}" in fresh_slugs
+    if ask:
+        text += "\n" + handoff.request(testers, pr.get("title"), hand["note"])
+    try:
+        sent = say(text=text, thread_ts=thread_ts,
+                   **({"blocks": handoff.blocks(text, ref, env), "unfurl_links": False} if ask else {}))
+    except Exception:
+        if kv_on:  # couldn't tell anyone — let a later message retry
+            kv_release_status(owner, repo, number, fresh_slugs)
+        raise
+    if kv_on:
+        # The claim is already written; bound how long it survives now
+        # that we know whether this PR can deploy any further.
+        kv_expire_notified(owner, repo, number, fresh_slugs)
+        if ask:
+            handoff.asked(ref, env, testers, sent, text)
+    else:
+        mark_pr_notified(owner, repo, pr, body, fresh_slugs)
 
 
 # An ellipsis where base...head should be, as typed or as Slack percent-encodes
@@ -1224,20 +1235,25 @@ PR_REF_RE = re.compile(r"([\w.-]+)/([\w.-]+)[#\s]+(\d+)")
 
 
 def handle_track_command(ack, command, respond, context=None, logger=None):
-    """`/track <PR> [@people] [| message]` — record watchers for a PR so the caller
+    """`/track` alone lists what is stuck on the way to Live (releases.py).
+
+    `/track <PR> [@people] [| message]` — record watchers for a PR so the caller
     (and anyone @mentioned) get the same #code-builds build/deploy tags, even for
     PRs not opened through me. Watchers live in the KV store (needs only read
     access to the PR); without a KV, falls back to hidden PR-body markers, which
     require push access to that repo."""
     ack()
     text = command.get("text", "") or ""
+    if not text.strip() and cards.enabled():
+        respond(text=releases.overview(time.time()), unfurl_links=False)
+        return
     parts = _split_top_level(text)  # "<PR> @teammates | custom message"
     head = parts[0]
     note = parts[1] if len(parts) > 1 and parts[1] else None
     m = PR_URL_RE.search(head) or PR_REF_RE.search(head)
     if not m:
         respond(":warning: Usage: `/track <pull-request link> [@teammates] [| message]`  "
-                "(or `/track owner/repo 123`)")
+                "(or `/track owner/repo 123`). On its own, `/track` lists the releases waiting to go Live.")
         return
     owner, repo, number = m.group(1), m.group(2), m.group(3)
     bot_id = (context or {}).get("bot_user_id")

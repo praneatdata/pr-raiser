@@ -34,7 +34,8 @@ pr-raiser: @you your PR #482 — ✅ Deployed on UAT
 | **Cross-fork PRs** | `forkowner:branch` and `forkowner:repo:branch` heads work. |
 | **Smart titles** | A single-commit PR is titled after that commit's subject (like GitHub does); multi-commit PRs fall back to `head-owner:head → base`. |
 | **Approver DMs** | @mention teammates and each gets a DM with the PR link and who asked. |
-| **Deploy tracking** | Tags you in-thread in #code-builds on ✅ Deployed on UAT / Staging / Live and ❌ Build failed. UAT is only announced once its services really run the new version. |
+| **Deploy tracking** | Tags you in-thread in #code-builds on ✅ Deployed on UAT / Staging / Live and ❌ Build failed, whichever build carries your PR. UAT is only announced once its services really run the new version. |
+| **Stuck releases** | `/track` on its own lists every release that waits for approval to go Live, when it expires, and the ones that didn't make it, with their PRs. Followers get a reminder the working day before a release expires, and hear when one was rejected or ran out of time. |
 | **Handing over to a tester** | **Add tester** on a card names who tests the PR and what to look at. After each deploy the bot asks them, with **Works** and **Broken** buttons, and passes the answer on to the PR's followers and the card. |
 | **Deploy notes** | Attach a message ("run the SSO regression once this is live") delivered to a teammate when the PR reaches each stage. |
 | **Monthly leaderboard** | Posted automatically on the 1st: who raised how many PRs last month, plus all-time totals. |
@@ -84,12 +85,18 @@ You (and anyone you @mention) get tagged in #code-builds as that PR builds and
 deploys. Tracking is stored in a KV store keyed by `owner/repo#number`, so it
 needs no write access to the repo.
 
+`/track` **on its own** lists what is stuck on the way to Live: releases waiting for
+approval, soonest to expire first, and the ones that didn't get there. Only you see it.
+
 ---
 
 ## Recent features
 
 Newest first.
 
+- **From Staging to Live** (Dec 2026) — `/track` on its own lists what is stuck, and
+  followers hear before a release expires and why one didn't go Live. "Deployed on Live"
+  also reaches PRs that went out with a later build than their own; nearly half do.
 - **Handing over to a tester** (Dec 2026) — name the tester once on the card instead of
   tagging them by hand under every build. See [Testers](#testers).
 - **Live PR card** (Dec 2026) — the reply to a compare link, `/pr` or the form is one
@@ -162,6 +169,9 @@ Newest first.
   takes over the pipeline, its deploy counts for this PR once GitHub confirms that it
   contains the merge commit. After a restart the bot re-reads the last day of
   #code-builds, so nothing is missed.
+- **Followers are tagged** in #code-builds when the PR gets somewhere, once per step. For
+  a PR with a card that includes a later merge's build, a release that didn't go Live, and
+  a reminder one working day before an approval runs out (CodePipeline allows 7 days).
 - **UAT** counts once the repo's services there have switched over: Flux says in
   #code-builds when each one starts, finishes or fails. A service belongs to the repo it
   is named after (`widgets-api` → `widgets`), or else to the only repo deploying at that
@@ -194,6 +204,7 @@ Slack ──▶ /slack/events ──▶ api/index.py (Flask under gunicorn)
                                  ├─▶ bot.py       compare links, /pr, /track, modal
                                  ├─▶ cards.py     the live PR cards: GitHub polling, build messages, edits
                                  ├─▶ handoff.py   testers: who is asked after a deploy, and the answer
+                                 ├─▶ releases.py  what is stuck between Staging and Live (/track alone)
                                  ├─▶ rollouts.py  have the services on UAT switched over?
                                  ├─▶ kv.py        Postgres (DATABASE_URL) — watchers, dedup, tallies
                                  ├─▶ events.py    pipeline history (raised, build and deploy stages)
@@ -206,6 +217,7 @@ Slack ──▶ /slack/events ──▶ api/index.py (Flask under gunicorn)
 | [bot.py](bot.py) | All bot logic, host-agnostic — parsing, GitHub calls, Slack handlers. |
 | [cards.py](cards.py) | The live PR card: what it says, and the background thread that keeps it current. |
 | [handoff.py](handoff.py) | Testers: the form, the request under a deploy, and the answer. |
+| [releases.py](releases.py) | The list behind `/track` on its own: releases waiting for approval or not Live. |
 | [rollouts.py](rollouts.py) | When the services on UAT have switched over, from Flux's messages. |
 | [api/index.py](api/index.py) | HTTP entry point: Slack's events, the dashboard, `/debug` and `/cron/leaderboard`. |
 | [socket_mode.py](socket_mode.py) | Socket Mode entry point for local dev / Docker (no public URL needed). |

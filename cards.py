@@ -46,6 +46,7 @@ BUILD_GRACE = 15 * MINUTE    # a build starts seconds after the merge; none this
 DEPLOY_LIMIT = 15 * DAY      # a release waits up to 7 days for approval, maybe twice
 QUIET_LIMIT = 30 * DAY       # an open PR nobody touched for this long: stop looking
 APPROVAL_WINDOW = 7 * DAY    # CodePipeline fails an approval nobody answered by then
+OLD_NEWS = HOUR              # don't tag anyone about a deploy longer ago than this
 SYNC_EVERY = 10 * MINUTE     # re-read the build channel, in case an event was lost
 BATCH = 20                   # PRs per GraphQL call
 
@@ -56,6 +57,7 @@ FOLLOW_ACTION, UNFOLLOW_ACTION, OPEN_ACTION = "pr_follow", "pr_unfollow", "pr_op
 TESTER_ACTION = "pr_tester"
 
 ENV_LABELS = {"uat": "UAT", "staging": "Staging", "prod": "Live"}
+APPROVE, LIVE_FAILED = "Waiting for approval to go Live", "Deploy to Live failed"
 
 
 # --- build messages -------------------------------------------------------------------
@@ -247,11 +249,11 @@ def esc(text):
     return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
-def _link(url, text):
+def link(url, text):
     return f"<{url}|{esc(text).replace('|', '/')}>" if url and len(url) < 500 else esc(text)
 
 
-def _when(ts):
+def when(ts):
     """A time Slack shows in the reader's own time zone: "today at 14:02"."""
     shown = datetime.fromtimestamp(ts, IST).strftime("%d %b at %H:%M IST")
     return f"<!date^{int(ts)}^{{date_short_pretty}} at {{time}}|{shown}>"
@@ -282,7 +284,7 @@ def _checks_row(s, now):
     running = c["total"] - c["done"]
     if c["failed"]:
         n = len(c["failed"])
-        shown = ", ".join(_link(url, name) + (" (required)" if required else "")
+        shown = ", ".join(link(url, name) + (" (required)" if required else "")
                           for name, url, required in c["failed"][:3])
         return BAD, ((f"{n} checks failed: " if n > 1 else "Check failed: ") + shown
                      + (f" and {n - 3} more" if n > 3 else "")
@@ -319,7 +321,7 @@ def _merge_row(s, now):
         return TODO, "Merge"
     if gh["state"] == "MERGED":
         by = f" by {esc(gh['merged_by'])}" if gh["merged_by"] else ""
-        return OK, f"Merged{by} {_when(gh['merged_at'])}"
+        return OK, f"Merged{by} {when(gh['merged_at'])}"
     if gh["state"] == "CLOSED":
         return STOP, "Closed without merging"
     if gh["conflict"]:
@@ -365,18 +367,20 @@ def _best_run(s):
     return max(s["runs"].values(), key=rank, default=None)
 
 
-def _reached(s):
-    """{stage: when} for every deploy stage a run carrying this PR got through."""
-    out = {}
-    for run in s["runs"].values():
-        for stage, at in _passed(run).items():
-            out[stage] = min(at, out.get(stage, at))
-    return out
-
-
-def _region(done, env):
-    """When `env` was reached in any region, or None."""
+def got_to(run, env):
+    """When a run got through `env`, in any region, or None. Production goes UK first, then
+    US, and only US counts as Live (as in bot._build_statuses); a pipeline that only has a
+    UK stage ends there."""
+    done = _passed(run)
+    if env == "prod" and ("prod-us" in run["stages"] or run["state"] != "SUCCEEDED"):
+        return done.get("prod-us")
     return min((at for stage, at in done.items() if stage.split("-")[0] == env), default=None)
+
+
+def _first(s, env):
+    """(when, run) of the first run that took this PR to `env`, or (None, None)."""
+    there = [(got_to(run, env), run) for run in s["runs"].values() if got_to(run, env)]
+    return min(there, key=lambda x: x[0], default=(None, None))
 
 
 def uat_failure(what, release):
@@ -384,23 +388,14 @@ def uat_failure(what, release):
     return f"Not on UAT: updating `{release}` failed" + (" and was rolled back" if what == "rolled back" else "")
 
 
-def _live(s):
-    """When the PR went Live. Production goes UK first, then US, and only US counts as
-    Live (as in bot._build_statuses); a pipeline that only has a UK stage ends there."""
-    done, run = _reached(s), _best_run(s)
-    if "prod-us" in done:
-        return done["prod-us"]
-    if run and run["state"] == "SUCCEEDED" and "prod-us" not in run["stages"]:
-        return _region(done, "prod")
-    return None
-
-
 def deployed(s):
     """(env, channel, ts) of the furthest deploy the PR has reached and of the build
     message that says so, or None."""
-    done, run = _reached(s), _best_run(s)
-    env = "prod" if _live(s) else next((e for e in ("staging", "uat") if _region(done, e)), None)
-    return (env, run["channel"], run["msg"]) if env and run["channel"] else None
+    for env in ("prod", "staging", "uat"):
+        _, run = _first(s, env)
+        if run:
+            return (env, run["channel"], run["msg"]) if run["channel"] else None
+    return None
 
 
 def _people(uids):
@@ -419,41 +414,53 @@ def _test_rows(s, env):
     return [(WAIT, f"Waiting for {_people(test['who'])} to test it on {label}")] if test.get("who") else []
 
 
-def _live_row(s, run, prod, staged_at, now):
-    """The Live step of a release that isn't Live yet, or None when there is no such
-    step. Production starts with a manual approval, and only one release at a time can
-    be in it: the next one queues, and a newer one can take its place."""
-    link = lambda text: _link(run["link"], text)
+def live_step(run, now):
+    """(icon, text) for the Live step of a release that isn't Live yet, or None when there
+    is no such step. Production starts with a manual approval, and only one release at a
+    time can be in it: the next one queues, and a newer one can take its place."""
+    prod = {x: r for x, r in run["stages"].items() if x.startswith("prod-")}
+    staged_at = got_to(run, "staging")
     deploying = run["answered"] or any(x in run["busy"] for x in prod)
     if "fail" in prod.values():
         took = run["v"] - run["answered"] if run["answered"] else None
         if took is not None and took >= MINUTE:
-            return BAD, link("Deploy to Live failed")
+            return BAD, LIVE_FAILED
         if staged_at and run["v"] - staged_at > APPROVAL_WINDOW - HOUR:
-            return BAD, link("Not Live: nobody approved the release within 7 days")
+            return BAD, "Not Live: nobody approved the release within 7 days"
         if took is not None:
-            return BAD, link("Not Live: the release was rejected")
-        return BAD, link("Deploy to Live failed" if deploying else
-                         "Not Live: the release was rejected, or its deploy failed")
+            return BAD, "Not Live: the release was rejected"
+        return BAD, LIVE_FAILED if deploying else "Not Live: the release was rejected, or its deploy failed"
     if run["state"] == "SUPERSEDED":
         return (WAIT, "A newer release took this one's place and will take this PR Live too") \
             if staged_at else (TODO, "Live")
     if run["state"] == "SUCCEEDED":
         return None                                # this pipeline ends at Staging
     if run["state"] in _DEAD:
-        return (BAD, link("Not Live: the release was stopped")) if staged_at or prod else (TODO, "Live")
+        return (BAD, "Not Live: the release was stopped") if staged_at or prod else (TODO, "Live")
     if prod.get("prod-uk") == "ok":
-        return WAIT, link("Going Live: UK is done, US is next")
+        return WAIT, "Going Live: UK is done, US is next"
     if prod:
-        waiting = staged_at and not deploying
-        return WAIT, link("Waiting for approval to go Live" if waiting else "Going Live")
+        return WAIT, APPROVE if staged_at and not deploying else "Going Live"
     if staged_at and now - staged_at > MINUTE:     # else it is about to enter the Live step
-        return WAIT, link("Queued for Live behind an earlier release")
+        return WAIT, "Queued for Live behind an earlier release"
     return TODO, "Live"
 
 
+def expires(run, now):
+    """When a release that waits for approval to go Live runs out of time, or None."""
+    return (run.get("entered") or run["v"]) + APPROVAL_WINDOW if live_step(run, now) == (WAIT, APPROVE) else None
+
+
+def _remind_at(expiry):
+    """A day before a release expires, or the Friday before when that is at a weekend."""
+    at = expiry - DAY
+    while datetime.fromtimestamp(at, IST).weekday() > 4:
+        at -= DAY
+    return at
+
+
 def _deploy_rows(s, now):
-    gh, run, done = s["gh"], _best_run(s), _reached(s)
+    gh, run = s["gh"], _best_run(s)
     base = s["base"].lower()
     if gh and gh["state"] == "CLOSED":
         return []
@@ -467,42 +474,83 @@ def _deploy_rows(s, now):
         return [(WAIT, "Waiting for the build to start")] + [(TODO, env) for env in path[1:]]
 
     st = run["stages"]
-    prod = {x: r for x, r in st.items() if x.startswith("prod-")}
+    prod = any(x.startswith("prod-") for x in st)
     first = "uat" if base == "uat" or "uat-us" in st else "staging"
     label = {"uat": "UAT", "staging": "Staging"}[first]
     first_result = next((r for x, r in st.items() if x.split("-")[0] == first), None)
-    at = _region(done, first)
+    at, live = _first(s, first)[0], _first(s, "prod")[0]
     superseded = run["state"] == "SUPERSEDED"
     rows = []
-    live = _live(s)
     if at:
-        rows.append((OK, f"Deployed on {label} {_when(at)}"))
+        rows.append((OK, f"Deployed on {label} {when(at)}"))
         if not live or first in (s.get("test") or {}):     # once it is Live, that is what's left to test
             rows += _test_rows(s, first)
     elif first == "staging" and prod and first_result is None:
         pass                                       # this pipeline goes straight to Live
     elif st.get("build") == "fail":
         why = run.get("why")
-        rows.append((BAD, _link(run["link"], "Build failed") + (f": {why}" if why else "")))
+        rows.append((BAD, link(run["link"], "Build failed") + (f": {why}" if why else "")))
     elif first_result == "fail":
-        rows.append((BAD, _link(run["link"], f"Deploy to {label} failed")))
+        rows.append((BAD, link(run["link"], f"Deploy to {label} failed")))
     elif first == "uat" and _uat_failed(run):
         rows.append((BAD, uat_failure(*_uat_failed(run))))
     elif superseded:
         rows.append((WAIT, "A newer merge took over this build and will deploy this PR too"))
     elif run["state"] in _DEAD:
-        rows.append((BAD, _link(run["link"], "Build stopped before it finished")))
+        rows.append((BAD, link(run["link"], "Build stopped before it finished")))
     elif st.get("build") == "ok":
-        rows.append((WAIT, _link(run["link"], f"Deploying to {label}")))
+        rows.append((WAIT, link(run["link"], f"Deploying to {label}")))
     else:
-        rows.append((WAIT, _link(run["link"], f"Building for {label}")))
+        rows.append((WAIT, link(run["link"], f"Building for {label}")))
     if first == "uat":
         return rows
 
     if live:
-        return rows + [(OK, f"Live {_when(live)}"), *_test_rows(s, "prod")]
-    row = _live_row(s, run, prod, at, now)
-    return rows + [row] if row else rows
+        return rows + [(OK, f"Live {when(live)}"), *_test_rows(s, "prod")]
+    step = live_step(run, now)
+    if not step:
+        return rows
+    icon, text = step
+    return rows + [(icon, text if icon == TODO or superseded else link(run["link"], text))]
+
+
+def _news(s, now):
+    """What the PR's followers should hear about its deploys: [(slug, headline, run, when)].
+    Whichever build carries the PR counts: when merges follow each other closely, a later
+    one's build often takes the earlier PRs along."""
+    news = []
+    for env, label in ENV_LABELS.items():
+        at, run = _first(s, env)
+        if run:
+            news.append((f"deployed-{env}", f"{OK} Deployed on {label}", run, at))
+    run = _best_run(s)
+    if run and not _first(s, "prod")[0]:
+        icon, text = live_step(run, now) or (None, "")
+        expiry = expires(run, now)
+        if icon == BAD:
+            slug = "deployfail-prod" if text == LIVE_FAILED and run.get("own") else f"notlive-{run['id']}"
+            news.append((slug, f"{BAD} {text}", run, run["v"]))
+        elif expiry and now >= _remind_at(expiry):
+            news.append((f"expiring-{run['id']}", f"{WAIT} Not Live yet: the release expires {when(expiry)} "
+                         "unless someone approves it", run, now))
+    return news
+
+
+def _tell(s, now):
+    """Tag the PR's followers about what is new, under the build message it comes from:
+    edits to the card notify nobody. False if that has to be tried again."""
+    told = s.setdefault("told", [])
+    for slug, headline, run, at in _news(s, now):
+        if slug in told:
+            continue
+        if now - at < OLD_NEWS and run["channel"]:
+            try:
+                _tag_pr(s, headline, slug, run["channel"], run["msg"])
+            except Exception:
+                log.exception("card %s: followers not tagged", _name(s))
+                return False
+        told.append(slug)
+    return True
 
 
 def finished(s, now):
@@ -516,7 +564,7 @@ def finished(s, now):
         return now - s["changed"] > QUIET_LIMIT
     since, run = now - gh["merged_at"], _best_run(s)
     if run:
-        deployed = _live(s) or _region(_reached(s), "uat") or \
+        deployed = _first(s, "prod")[0] or _first(s, "uat")[0] or \
             (run["state"] == "SUCCEEDED" and "uat-us" not in run["stages"])
     else:
         deployed = now - s["noticed"] > BUILD_GRACE
@@ -548,7 +596,7 @@ def render(s, now):
     lines = "\n".join(f"{icon}  {text}" for icon, text in rows)
     blocks = [
         {"type": "section", "expand": True, "text": {
-            "type": "mrkdwn", "text": f"*{_link(s['url'], 'PR #%s' % s['number'])}*  {esc(s['title'])}"}},
+            "type": "mrkdwn", "text": f"*{link(s['url'], 'PR #%s' % s['number'])}*  {esc(s['title'])}"}},
         {"type": "context", "elements": [{"type": "mrkdwn", "text": about}]},
         {"type": "section", "expand": True, "text": {"type": "mrkdwn", "text": lines}},
         {"type": "actions", "elements": buttons},
@@ -571,10 +619,13 @@ _client = None
 _headers = None            # bot.gh_headers
 _repos = None              # the org's repo names, to tell whose service is updated on UAT
 _tag = None                # bot.handle_build_notification, for tags that had to wait
+_tag_pr = None             # bot.tag_pr
 _held = {}                 # repo -> when to look again at services still switching over
 _cards = {}                # (repo in lower case, number) -> Card
 _recent = {}               # build messages by ts: a build starts before its merge is noticed
-_lock = threading.Lock()   # guards the two dicts above
+_runs = {}                 # every pipeline run of the last two weeks by id, for releases.py
+_history_read = False      # whether _runs goes back that far yet
+_lock = threading.Lock()   # guards the three dicts above
 _wake = threading.Event()
 _channel = None            # where BuildBot posts, learned from its messages
 _looked = 0.0              # when the loop last ran, for /debug
@@ -674,6 +725,23 @@ def permalink(client, channel, ts):
         return ""
 
 
+_workspace = None          # https://<name>.slack.com
+
+
+def build_link(run):
+    """Permalink of a run's build message. Slack is asked once; from then on only the
+    channel and the time differ."""
+    global _workspace
+    if not run["channel"]:
+        return ""
+    if _workspace:
+        return f"{_workspace}/archives/{run['channel']}/p{run['msg'].replace('.', '')}"
+    url = permalink(_client, run["channel"], run["msg"])
+    if "/archives/" in url:
+        _workspace = url.split("/archives/")[0]
+    return url
+
+
 def post(client, channel, p, pr, lead, thread_ts=None, note=""):
     """Post the card of a PR (`pr` as GitHub's REST API returns it) and keep it current.
 
@@ -719,7 +787,7 @@ def _show(card, now=None):
     s = card.s
     run = _best_run(s)
     if run and run["link"] is None:
-        run["link"] = permalink(_client, run["channel"], run["msg"]) if run["channel"] else ""
+        run["link"] = build_link(run)
     over = finished(s, now)
     blocks, text = render(s, now)
     sig = _signature(blocks)
@@ -738,6 +806,8 @@ def _show(card, now=None):
             over = True
         s.update(sig=sig, changed=now)
         card.due = _next_look(s, now)
+    if not _tell(s, now):
+        card.due, over = now + 2 * FAST, False
     _save(card, active=not over)
     if over:
         with _lock:
@@ -753,9 +823,12 @@ def _next_look(s, now):
     if gh["state"] == "MERGED":
         if not _checks_over(s, now):
             return now + FAST
-        staged = _region(_reached(s), "staging")
-        if staged and now - staged <= MINUTE:      # see _live_row: queued, or moving on?
+        staged, run = _first(s, "staging")[0], _best_run(s)
+        if staged and now - staged <= MINUTE:      # see live_step: queued, or moving on?
             return staged + MINUTE + 1
+        expiry = run and expires(run, now)
+        if expiry and _remind_at(expiry) > now:
+            return _remind_at(expiry)
         return 1 + (gh["merged_at"] + DEPLOY_LIMIT if s["runs"] else s["noticed"] + BUILD_GRACE)
     quiet = now - s["changed"]
     return now + (FAST if quiet < 30 * MINUTE else MINUTE if quiet < 6 * HOUR else
@@ -798,20 +871,33 @@ def _apply_build(card, b):
             same = b["pipe"] in pipes if pipes else b["repo"] and _builds_branch(b["pipe"], s["base"])
             if not same or b["v"] < merged_at or not _contains(s, b["sha"]):
                 return False
-        run = s["runs"][b["id"]] = {"pipe": b["pipe"], "began": float(b["msg"]), "v": 0, "msg": "",
-                                    "state": "", "stages": {}, "at": {}, "busy": [], "answered": None,
-                                    "channel": None, "link": None}
-    # Edits can be handled out of order, and a second message holds only the later
-    # stages: keep what is known, and let the newer of the two win.
+        run = s["runs"][b["id"]] = {**_new_run(b), "own": sha.startswith(b["sha"])}
+    _fold(run, b)
+    run["rollout"] = _rollout(s["repo"], run)
+    return True
+
+
+def _new_run(b):
+    return {"id": b["id"], "pipe": b["pipe"], "repo": b["repo"], "sha": b["sha"], "began": float(b["msg"]),
+            "v": 0, "msg": "", "state": "", "stages": {}, "at": {}, "busy": [], "entered": None,
+            "answered": None, "channel": None, "link": None}
+
+
+def _fold(run, b):
+    """Take a build message into what is known of its run. Edits can be handled out of
+    order, and a second message holds only the later stages: keep what is known, and let
+    the newer of the two win."""
     newer = b["v"] >= run["v"]
-    if newer and run["msg"] and b["msg"] != run["msg"] and \
-            any(run["stages"].get(x) == "run" for x in b["stages"] if x.startswith("prod-")):
+    old, new = (run["stages"], b["stages"]) if newer else (b["stages"], run["stages"])
+    if run["msg"] and b["msg"] != run["msg"] and \
+            any(old.get(x) == "run" for x in new if x.startswith("prod-")):
         # It was already in the Live step, waiting. Only an answer to its approval (or
         # the 7 days running out) sets it moving again.
-        run["answered"] = float(b["msg"])
-    old, new = (run["stages"], b["stages"]) if newer else (b["stages"], run["stages"])
+        run["answered"] = float(b["msg"] if newer else run["msg"])
     run["stages"] = {**old, **new}
     run["busy"] = sorted({*run["busy"], *b["busy"]})
+    if not run.get("entered") and any(x.startswith("prod-") and r == "run" for x, r in b["stages"].items()):
+        run["entered"] = b["v"]            # in the Live step from here on
     if newer:
         run.update(v=b["v"], state=b["state"], why=b["why"])
         if b["msg"] != run["msg"]:
@@ -821,8 +907,6 @@ def _apply_build(card, b):
             run["at"].setdefault(stage, b["v"])
         elif result != "ok":
             run["at"].pop(stage, None)
-    run["rollout"] = _rollout(s["repo"], run)
-    return True
 
 
 def _rollout(repo, run):
@@ -884,7 +968,21 @@ def _remember(msg, channel):
         _recent[b["msg"]] = b
         while len(_recent) > 500:
             del _recent[min(_recent)]
+        _note_run(b)
     return b
+
+
+def _note_run(b):
+    """Keep _runs current. The caller holds _lock."""
+    _fold(_runs.setdefault(b["id"], _new_run(b)), b)
+    while len(_runs) > 1500:
+        del _runs[min(_runs, key=lambda i: _runs[i]["began"])]
+
+
+def runs():
+    """(every pipeline run of the last two weeks, whether that is all of them yet)."""
+    with _lock:
+        return [{**r, "stages": dict(r["stages"]), "at": dict(r["at"])} for r in _runs.values()], _history_read
 
 
 def _on_build(msg, channel):
@@ -1024,6 +1122,30 @@ def _sync_builds(window):
         _send_tag(b, _channel)
 
 
+def _read_history(client):
+    """Fill _runs with the builds before the ones _sync_builds reads: a release can wait
+    a week for its approval, and then another. Slowly: nothing waits for this."""
+    global _history_read
+    builds, cursor, now = [], None, time.time()
+    try:
+        while _client is client:
+            r = client.conversations_history(channel=_channel, limit=200, cursor=cursor,
+                                             oldest=f"{now - DEPLOY_LIMIT:.6f}", latest=f"{now - DAY / 2:.6f}")
+            builds += [{**b, "channel": _channel} for b in map(parse_build, r["messages"]) if b]
+            cursor = (r.get("response_metadata") or {}).get("next_cursor")
+            if not cursor:
+                break
+            time.sleep(1)
+    except Exception as e:
+        log.warning("cards: older builds not read: %s", e)
+        return
+    with _lock:
+        for b in sorted(builds, key=lambda b: b["v"]):
+            _note_run(b)
+    _history_read = True
+    log.info("cards: %d pipeline runs known", len(_runs))
+
+
 def _restore():
     """Pick up the cards that were still updating when the bot last stopped."""
     global _channel
@@ -1060,7 +1182,7 @@ def _tick(synced):
 
 def _loop(client):
     global _looked
-    restored, synced = False, 0.0
+    restored, synced, reading = False, 0.0, None
     while _client is client:
         if not restored:
             try:
@@ -1072,6 +1194,9 @@ def _loop(client):
             synced = _tick(synced)
         except Exception:
             log.exception("cards: a pass failed")
+        if _channel and not reading:
+            reading = threading.Thread(target=_read_history, args=(client,), name="pr-builds", daemon=True)
+            reading.start()
         _looked = now = time.time()
         with _lock:
             due = min([*(c.due for c in _cards.values()), *_held.values()], default=now + SYNC_EVERY)
@@ -1079,15 +1204,16 @@ def _loop(client):
         _wake.clear()
 
 
-def start(client, headers, repos, tag):
+def start(client, headers, repos, tag, tag_pr):
     """Turn cards on and keep them current from a background thread. The rest comes from
     bot.py: headers({"owner", "repo"}) are GitHub's auth headers, repos() the org's repo
-    names, and tag(msg, channel) tags a PR's followers under a build message."""
-    global _client, _headers, _repos, _tag, _looked
+    names, tag(msg, channel) tags the followers of the PR a build message is about, and
+    tag_pr(state, headline, slug, channel, ts) those of a card's PR."""
+    global _client, _headers, _repos, _tag, _tag_pr, _looked
     if kv.backend() != "postgres":
         log.info("cards: off (they need the Postgres store)")
         return None
-    _client, _headers, _repos, _tag, _looked = client, headers, repos, tag, time.time()
+    _client, _headers, _repos, _tag, _tag_pr, _looked = client, headers, repos, tag, tag_pr, time.time()
     t = threading.Thread(target=_loop, args=(client,), name="pr-cards", daemon=True)
     t.start()
     return t

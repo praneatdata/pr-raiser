@@ -246,7 +246,8 @@ def cards_on(monkeypatch):
         chat_getPermalink=lambda **kw: {"permalink": "https://slack.test/x"})
     slack.chat_update = lambda **kw: slack.edits.append(kw)
     for name, value in dict(_client=slack, _headers=lambda p: {"Authorization": "t"}, _cards={}, _recent={},
-                            _held={}, _repos=lambda: ["Widgets"], _tag=bot.tag_followers(slack), _channel=None).items():
+                            _held={}, _repos=lambda: ["Widgets"], _tag=bot.taggers(slack)[0], _tag_pr=bot.taggers(slack)[1],
+                            _runs={}, _channel=None).items():
         monkeypatch.setattr(cards, name, value)
     monkeypatch.setattr(cards.rollouts, "_releases", {})
     return SimpleNamespace(cards=cards, slack=slack)
@@ -307,7 +308,7 @@ def test_the_build_channel_is_remembered(cards_on):
 def test_start_turns_cards_on(cards_on, monkeypatch):
     cards = cards_on.cards
     monkeypatch.setattr(cards, "_loop", lambda client: None)
-    assert cards.start(cards_on.slack, bot.gh_headers, list, print) is not None
+    assert cards.start(cards_on.slack, bot.gh_headers, list, print, print) is not None
     assert cards.status()["on"] is True and cards.status()["updating"] == 0
 
 

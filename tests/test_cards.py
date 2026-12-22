@@ -50,18 +50,22 @@ class Slack:
 def slack(monkeypatch):
     """Cards on, with a fake Slack, a settable clock and a store that remembers saves."""
     client = Slack()
-    client.now, client.saves, client.tags = T0, [], []
+    client.now, client.saves, client.tags, client.told = T0, [], [], []
     monkeypatch.setattr(cards, "_client", client)
     monkeypatch.setattr(cards, "_headers", lambda p: {"Authorization": "Bearer t"})
     monkeypatch.setattr(cards, "_cards", {})
     monkeypatch.setattr(cards, "_recent", {})
+    monkeypatch.setattr(cards, "_runs", {})
     monkeypatch.setattr(cards, "_held", {})
+    monkeypatch.setattr(cards, "_tag_pr", lambda s, headline, slug, channel, ts: client.told.append(
+        (slug, plain(headline), ts)))
     monkeypatch.setattr(cards, "_repos", lambda: ["Widgets", "widgets-admin", "gadgets"])
     monkeypatch.setattr(cards, "_tag", lambda msg, channel: client.tags.extend(
         h for h, _ in bot._wait_for_uat(msg, bot._build_statuses(msg))))
     monkeypatch.setattr(cards.rollouts, "_releases", {})
     monkeypatch.setattr(cards, "_contained", {})
     monkeypatch.setattr(cards, "_channel", "CBUILDS")
+    monkeypatch.setattr(cards, "_workspace", None)
     monkeypatch.setattr(cards, "_save", lambda card, active=True: client.saves.append(active))
     monkeypatch.setattr(cards.kv, "pg", lambda *a, **k: None)
     monkeypatch.setattr(cards.time, "time", lambda: client.now)
@@ -307,8 +311,8 @@ def test_long_lists_are_cut_and_names_escaped(slack, monkeypatch):
     github(monkeypatch, node([check(f"c{i}", "FAILURE") for i in range(5)]))
     look(slack)
     assert rows(s)[0][1] == "5 checks failed: c0, c1, c2 and 2 more"
-    assert cards._link("https://x", "a|b <c>") == "<https://x|a/b &lt;c&gt;>"
-    assert cards._link("https://x/" + "y" * 600, "a") == "a"      # Slack caps a block's text
+    assert cards.link("https://x", "a|b <c>") == "<https://x|a/b &lt;c&gt;>"
+    assert cards.link("https://x/" + "y" * 600, "a") == "a"      # Slack caps a block's text
 
 
 # --- after the merge ------------------------------------------------------------------
@@ -624,8 +628,87 @@ def test_staging_time_is_when_the_pr_first_got_there(slack, monkeypatch):
     parked = "Source:ok Build:ok DeployTo-staging-us:ok"
     cards.on_build(build(parked + " DeployTo-prod-uk:run", pipe=PROD, ts=MERGED_AT + 9, edited=MERGED_AT + 300))
     cards.on_build(build(parked, pipe=PROD, sha=LATER, run="run-2", ts=MERGED_AT + 500, edited=MERGED_AT + 900))
-    assert cards._region(cards._reached(s), "staging") == MERGED_AT + 300
+    assert cards._first(s, "staging")[0] == MERGED_AT + 300
     assert rows(s, MERGED_AT + 2000)[-1][1] == "Waiting for approval to go Live"   # the first is the one to approve
+
+
+# --- telling followers ----------------------------------------------------------------
+
+STAGED = "Source:ok Build:ok DeployTo-staging-us:ok"
+
+
+def test_followers_hear_from_whichever_build_carries_their_pr(slack, monkeypatch):
+    merge(slack, monkeypatch, "master")
+    monkeypatch.setattr(requests, "get", lambda *a, **k: MagicMock(json=lambda: {"status": "ahead"}))
+    t = MERGED_AT + 400
+    cards.on_build(build("Source:ok", "SUPERSEDED", pipe=PROD, ts=MERGED_AT + 9, edited=MERGED_AT + 60), "CBUILDS")
+    later = dict(pipe=PROD, sha=LATER, run="run-2", ts=MERGED_AT + 50)
+    slack.now = t + 1
+    cards.on_build(build(STAGED, edited=t, **later), "CBUILDS")
+    where = f"{MERGED_AT + 50:.6f}"
+    assert slack.told == [("deployed-staging", ":white_check_mark: Deployed on Staging", where)]
+    slack.now = t + 301
+    cards.on_build(build(STAGED + " DeployTo-prod-uk:ok DeployTo-prod-us:ok", "SUCCEEDED", edited=t + 300, **later), "CBUILDS")
+    assert slack.told[1:] == [("deployed-prod", ":white_check_mark: Deployed on Live", where)] and cards._cards == {}
+
+
+def test_followers_hear_before_a_release_expires_and_when_it_did(slack, monkeypatch):
+    s, t = merge(slack, monkeypatch, "master"), MERGED_AT + 300
+    slack.now = t + 1
+    cards.on_build(build(STAGED + " DeployTo-prod-uk:run", pipe=PROD, ts=MERGED_AT + 9, edited=t), "CBUILDS")
+    assert rows(s)[-1][1] == "Waiting for approval to go Live" and [x[0] for x in slack.told] == ["deployed-staging"]
+    card = next(iter(cards._cards.values()))
+    day_before = t + 6 * cards.DAY
+    slack.now = t + 90
+    cards._show(card)
+    assert card.due == day_before                          # nothing to do until then
+    look(slack, day_before - 60)
+    assert len(slack.told) == 1
+    look(slack, day_before + 1)
+    look(slack, day_before + 500)
+    assert slack.told[1:] == [("expiring-run-1", ":hourglass_flowing_sand: Not Live yet: the release expires TIME "
+                               "unless someone approves it", f"{MERGED_AT + 9:.6f}")]
+    slack.now = t + 7 * cards.DAY + 5
+    cards.on_build(build("DeployTo-prod-uk:fail", "FAILED", pipe=PROD, ts=slack.now - 1), "CBUILDS")
+    assert slack.told[2:] == [("notlive-run-1", ":x: Not Live: nobody approved the release within 7 days",
+                               f"{slack.now - 1:.6f}")]
+
+
+@pytest.mark.parametrize("expires,reminded", [
+    ("2026-12-23T08:00:00+05:30", "2026-12-22T08:00:00+05:30"),        # Wednesday
+    ("2026-12-26T15:00:00+05:30", "2026-12-25T15:00:00+05:30"),        # Saturday
+    ("2026-12-27T15:00:00+05:30", "2026-12-25T15:00:00+05:30"),        # Sunday
+    ("2026-12-28T15:00:00+05:30", "2026-12-25T15:00:00+05:30"),        # Monday: not on Sunday, but on Friday
+])
+def test_reminders_come_on_a_working_day(expires, reminded):
+    assert cards._remind_at(cards._epoch(expires)) == cards._epoch(reminded)
+
+
+def test_a_failed_live_deploy_is_the_dashboards_business_only_for_its_own_pr(slack, monkeypatch):
+    s, t = merge(slack, monkeypatch, "master"), MERGED_AT + 300
+    parts = dict(pipe=PROD, ts=MERGED_AT + 9)
+    slack.now = t + 700
+    cards.on_build(build(STAGED + " DeployTo-prod-uk:run", edited=t, **parts), "CBUILDS")
+    cards.on_build(build("DeployTo-prod-uk:fail", "FAILED", pipe=PROD, ts=t + 600, edited=t + 690), "CBUILDS")
+    assert slack.told[-1][:2] == ("deployfail-prod", ":x: Deploy to Live failed")
+    s["runs"]["run-1"]["own"] = False
+    assert cards._news(s, slack.now)[-1][0] == "notlive-run-1"
+
+
+def test_old_news_is_not_told_and_a_failed_tag_is_tried_again(slack, monkeypatch):
+    s, t = merge(slack, monkeypatch), MERGED_AT + 60
+    done = build("Source:ok Build:ok DeployTo-uat-us:ok", "SUCCEEDED", ts=MERGED_AT + 9, edited=t)
+    real, broken = cards._tag_pr, MagicMock(side_effect=SlackApiError("no", {"error": "ratelimited"}))
+    monkeypatch.setattr(cards, "_tag_pr", broken)
+    slack.now = t + 5
+    cards.on_build(done, "CBUILDS")
+    card = next(iter(cards._cards.values()))               # done, but kept until everyone was told
+    assert broken.call_count == 1 and card.due == t + 5 + 2 * cards.FAST and s["told"] == []
+    monkeypatch.setattr(cards, "_tag_pr", real)
+    look(slack, card.due)
+    assert [x[0] for x in slack.told] == ["deployed-uat"] and cards._cards == {}
+    s["told"], slack.now = [], t + 2 * cards.HOUR
+    assert cards._tell(s, slack.now) and len(slack.told) == 1 and s["told"] == ["deployed-uat"]
 
 
 def test_checks_that_fail_after_the_merge_are_shown(slack, monkeypatch):
@@ -773,7 +856,7 @@ def test_the_loop_itself(slack, monkeypatch):
         monkeypatch.setattr(cards, name, value)
     monkeypatch.setattr(cards.kv, "backend", lambda: "postgres")
     monkeypatch.setattr(cards.kv, "pg", down)
-    thread = cards.start(slack, lambda p: {"Authorization": "t"}, lambda: ["widgets"], lambda msg, channel: None)
+    thread = cards.start(slack, lambda p: {"Authorization": "t"}, lambda: ["widgets"], lambda *a: None, lambda *a: None)
     try:
         assert cards.post(slack, "C1", P, PR, "x")
         deadline = time.monotonic() + 5
@@ -788,7 +871,7 @@ def test_the_loop_itself(slack, monkeypatch):
 
 
 def test_off_without_postgres(monkeypatch):
-    assert cards.start(MagicMock(), bot.gh_headers, list, print) is None
+    assert cards.start(MagicMock(), bot.gh_headers, list, print, print) is None
     assert not cards.enabled() and cards.status() == {"on": False}
     assert cards.post(MagicMock(), "C1", P, PR, "x") is False
     cards.on_build(build("Build:ok"))                      # quietly ignored

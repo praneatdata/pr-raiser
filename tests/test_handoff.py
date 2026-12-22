@@ -15,7 +15,7 @@ REF = "acme/widgets#7"
 
 
 @pytest.fixture
-def store(monkeypatch):
+def store(slack, monkeypatch):  # noqa: F811
     """The hashes and sets of kv.py, in memory."""
     h, sets = {}, {}
     monkeypatch.setattr(bot.kv, "kv_available", lambda: True)
@@ -26,6 +26,7 @@ def store(monkeypatch):
     monkeypatch.setattr(bot.kv, "expire", lambda k, s: 1)
     monkeypatch.setattr(bot.kv, "sadd", lambda k, *m: len(set(m) - sets.setdefault(k, set())) if not sets[k].update(m) else 0)
     monkeypatch.setattr(handoff, "_followers", bot.kv_get_watchers)
+    monkeypatch.setattr(cards, "_tag_pr", bot.taggers(slack)[1])
     claimed = set()
     monkeypatch.setattr(bot, "kv_claim_status", lambda o, r, n, s: s not in claimed and not claimed.add(s))
     return h
@@ -92,7 +93,7 @@ def test_from_the_card_to_the_answer(slack, store, forms, monkeypatch):  # noqa:
     asked = slack.posts[-1]
     assert asked["text"] == (
         "<@U1> your PR <https://github.com/acme/widgets/pull/7|#7> — :white_check_mark: Deployed on UAT\n"
-        "<@U2> please test it: *Fix &lt;the&gt; thing*\n> the summary page\n> both clients")
+        "<@U2> please test it: *Fix the thing*\n> the summary page\n> both clients")
     assert asked["blocks"][0]["text"]["text"] == asked["text"] and buttons(asked) == ["Works", "Broken"]
     assert asked["thread_ts"] == f"{MERGED_AT + 9:.6f}"
     assert shown(slack)[-2:] == ["Deployed on UAT TIME", "Waiting for <@U2> to test it on UAT"]
