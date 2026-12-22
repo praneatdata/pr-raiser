@@ -51,10 +51,10 @@ SYNC_EVERY = 10 * MINUTE     # re-read the build channel, in case an event was l
 BATCH = 20                   # PRs per GraphQL call
 
 OK, WAIT, BAD = ":white_check_mark:", ":hourglass_flowing_sand:", ":x:"
-TODO, SKIP, STOP = ":white_circle:", ":heavy_minus_sign:", ":no_entry_sign:"
+TODO, SKIP, STOP, NEXT = ":white_circle:", ":heavy_minus_sign:", ":no_entry_sign:", ":arrow_right:"
 
 FOLLOW_ACTION, UNFOLLOW_ACTION, OPEN_ACTION = "pr_follow", "pr_unfollow", "pr_open"
-TESTER_ACTION = "pr_tester"
+TESTER_ACTION, RAISE_ACTION = "pr_tester", "pr_raise_live"
 
 ENV_LABELS = {"uat": "UAT", "staging": "Staging", "prod": "Live"}
 APPROVE, LIVE_FAILED = "Waiting for approval to go Live", "Deploy to Live failed"
@@ -136,19 +136,25 @@ _PR_FIELDS = """
 """
 
 
+def graphql(headers, query, **variables):
+    """The data GitHub answers with. Raises when there is none."""
+    r = requests.post(f"{GITHUB_API}/graphql", headers=headers,
+                      json={"query": query, "variables": variables}, timeout=30)
+    r.raise_for_status()
+    answer = r.json()
+    if not answer.get("data"):
+        raise ValueError(f"no data: {json.dumps(answer.get('errors'))[:300]}")
+    return answer["data"]
+
+
 def fetch(headers, prs):
     """The GraphQL node of each (owner, repo, number), None for one that can't be read."""
     query = " ".join(
         "p%d: repository(owner: %s, name: %s) { pullRequest(number: %d) { %s } }"
         % (i, json.dumps(owner), json.dumps(repo), number, _PR_FIELDS % {"n": number})
         for i, (owner, repo, number) in enumerate(prs))
-    r = requests.post(f"{GITHUB_API}/graphql", headers=headers,
-                      json={"query": "query { %s }" % query}, timeout=30)
-    r.raise_for_status()
-    answer = r.json()
-    if not answer.get("data"):
-        raise ValueError(f"no data: {json.dumps(answer.get('errors'))[:300]}")
-    return [(answer["data"].get(f"p{i}") or {}).get("pullRequest") for i in range(len(prs))]
+    data = graphql(headers, "query { %s }" % query)
+    return [(data.get(f"p{i}") or {}).get("pullRequest") for i in range(len(prs))]
 
 
 def _checks(node):
@@ -575,9 +581,20 @@ def finished(s, now):
     return since > DEPLOY_LIMIT or bool(deployed and _checks_over(s, now))
 
 
+def raise_button(s):
+    """The button that takes a change on from `uat` to Live (promote.py), None when it
+    isn't merged yet or somebody did."""
+    if s["base"].lower() != "uat" or not s["gh"] or s["gh"]["state"] != "MERGED" or s.get("next"):
+        return None
+    return {"type": "button", "action_id": RAISE_ACTION, "value": _name(s),
+            "text": {"type": "plain_text", "text": "Raise master PR"}}
+
+
 def render(s, now):
     """(blocks, text): the card, and the same in plain text for notifications."""
     rows = [_checks_row(s, now), _approval_row(s), _merge_row(s, now), *_deploy_rows(s, now)]
+    if s.get("next"):
+        rows.append((NEXT, f"Raised for `{esc(s['next']['into'])}` as {link(s['next']['url'], 'PR #%s' % s['next']['number'])}"))
     over = finished(s, now)
     about = f"`{esc(s['repo'])}`  `{esc(s['head'])}` into `{esc(s['base'])}`"
     if s["by"]:
@@ -591,6 +608,8 @@ def render(s, now):
         about += "\nThis card has stopped updating."
     buttons = [{"type": "button", "action_id": OPEN_ACTION, "url": s["url"],
                 "text": {"type": "plain_text", "text": "Open in GitHub"}}]
+    if raise_button(s):
+        buttons.insert(0, raise_button(s))
     if not s["gh"] or s["gh"]["state"] != "CLOSED":
         buttons.insert(0, {"type": "button", "action_id": TESTER_ACTION, "value": _name(s),
                            "text": {"type": "plain_text", "text": "Change tester" if testers else "Add tester"}})
@@ -688,22 +707,42 @@ def find(owner, repo, number):
     return row[0] if row else None
 
 
+def _card(owner, repo, number):
+    """A PR's card, also one that has stopped updating. None if it never had one."""
+    key = _key(owner, repo, number)
+    card = _cards.get(key) if enabled() else None
+    if card or not enabled():
+        return card
+    row = kv.pg("SELECT state, active FROM {s}.pr_cards WHERE repo = %(r)s AND pr = %(n)s",
+                {"r": key[0], "n": key[1]}, "one")
+    if not row:
+        return None
+    card = Card(row[0])
+    if row[1]:
+        with _lock:
+            card = _cards.setdefault(key, card)
+    return card
+
+
+def load(owner, repo, number):
+    """State of a PR's card, also of one that has stopped updating. None without a card."""
+    card = _card(owner, repo, number)
+    return card.s if card else None
+
+
+def recent(owner, repo):
+    """State of each of the repo's cards that changed in the last two weeks."""
+    rows = kv.pg("SELECT state FROM {s}.pr_cards WHERE repo = %(r)s AND updated_at > now() - interval '14 days'",
+                 {"r": _key(owner, repo, 0)[0]}, "all") if enabled() else None
+    return [state for state, in rows or []]
+
+
 def amend(owner, repo, number, change):
     """change(state) of a PR's card for something this module can't see happen, and show
     it, even on a card that has stopped updating. Returns the state, None without a card."""
-    if not enabled():
-        return None
-    key = _key(owner, repo, number)
-    card = _cards.get(key)
+    card = _card(owner, repo, number)
     if not card:
-        row = kv.pg("SELECT state, active FROM {s}.pr_cards WHERE repo = %(r)s AND pr = %(n)s",
-                    {"r": key[0], "n": key[1]}, "one")
-        if not row:
-            return None
-        card = Card(row[0])
-        if row[1]:
-            with _lock:
-                card = _cards.setdefault(key, card)
+        return None
     with card.lock:
         change(card.s)
         _show(card)
@@ -759,7 +798,8 @@ def post(client, channel, p, pr, lead, thread_ts=None, note=""):
     s = {
         "owner": p["owner"], "repo": p["repo"], "number": pr["number"], "url": pr["html_url"],
         "title": pr["title"], "head": p["api_head"], "base": p["base_branch"], "lead": lead, "note": note,
-        "by": None if thread_ts else p.get("requester"),   # in a thread, the first message says who
+        "thread": thread_ts,                               # where the first message says who raised it
+        "by": None if thread_ts and not p.get("from") else p.get("requester"),
         "head_at": _epoch(pr.get("created_at")) or now, "changed": now, "gh": None, "runs": {},
     }
     blocks, text = render(s, now)
@@ -1139,7 +1179,7 @@ def _sync_builds(window):
         cursor = (r.get("response_metadata") or {}).get("next_cursor")
         if not cursor:
             break
-    messages.reverse()                     # oldest first
+    messages.sort(key=lambda m: float(m["ts"]))
     for msg in messages:                   # which repos were deploying tells whose a service is,
         _remember(msg, _channel)
     for msg in messages:                   # and how the services did tells where a build is

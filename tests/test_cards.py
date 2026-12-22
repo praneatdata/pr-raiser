@@ -337,7 +337,7 @@ def test_uat_from_merge_to_deployed(slack, monkeypatch):
     slack.now += 30
     cards.on_build(build("Source:ok Build:ok DeployTo-uat-us:ok", "SUCCEEDED", ts=MERGED_AT + 9, edited=slack.now))
     assert shown(slack) == ["Checks passed", "Approved by ann", "Merged by ann TIME", "Deployed on UAT TIME"]
-    assert [b["action_id"] for b in slack.edits[-1]["blocks"][3]["elements"]] == ["pr_tester", "pr_open"]   # nothing left to follow
+    assert [b["action_id"] for b in slack.edits[-1]["blocks"][3]["elements"]] == ["pr_tester", "pr_raise_live", "pr_open"]   # nothing left to follow
     assert cards._cards == {} and slack.saves[-1] is False
 
 

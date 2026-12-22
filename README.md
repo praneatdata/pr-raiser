@@ -94,6 +94,9 @@ approval, soonest to expire first, and the ones that didn't get there. Only you 
 
 Newest first.
 
+- **Raise master PR** (Dec 2026) — a button on the card of a PR that was merged into `uat`.
+  It finds the branch for Live and opens the `/pr` form filled in. See
+  [From UAT to Live](#from-uat-to-live).
 - **From Staging to Live** (Dec 2026) — `/track` on its own lists what is stuck, and
   followers hear before a release expires and why one didn't go Live. "Deployed on Live"
   also reaches PRs that went out with a later build than their own; nearly half do.
@@ -196,6 +199,20 @@ Testers are only tagged in #code-builds, so they need to be in that channel.
 
 ---
 
+### From UAT to Live
+
+Once a PR is merged into `uat`, its card has a **Raise master PR** button. So does the
+message that a tester found it working on UAT. The button opens the `/pr` form with
+
+- the base branch the repo's latest PRs for Live used (`master`, `prod`, ...),
+- the branch named like the UAT one: `widgets-master` or `widgets` for `widgets-uat`, in the
+  same fork. In repos that merge `uat` itself it is `uat`; when nothing fits, it asks,
+- the UAT PR's title, with "(uat)" changed to "(master)".
+
+The new PR's card is posted next to the first one. Followers and testers of the UAT PR come
+along. The UAT card then links to the new PR and drops the button, also when the PR for
+Live was raised with a compare link or `/pr`.
+
 ## How it works
 
 ```
@@ -204,6 +221,7 @@ Slack ──▶ /slack/events ──▶ api/index.py (Flask under gunicorn)
                                  ├─▶ bot.py       compare links, /pr, /track, modal
                                  ├─▶ cards.py     the live PR cards: GitHub polling, build messages, edits
                                  ├─▶ handoff.py   testers: who is asked after a deploy, and the answer
+                                 ├─▶ promote.py   from UAT to Live: finds the branch, links the two PRs
                                  ├─▶ releases.py  what is stuck between Staging and Live (/track alone)
                                  ├─▶ rollouts.py  have the services on UAT switched over?
                                  ├─▶ kv.py        Postgres (DATABASE_URL) — watchers, dedup, tallies
@@ -217,6 +235,7 @@ Slack ──▶ /slack/events ──▶ api/index.py (Flask under gunicorn)
 | [bot.py](bot.py) | All bot logic, host-agnostic — parsing, GitHub calls, Slack handlers. |
 | [cards.py](cards.py) | The live PR card: what it says, and the background thread that keeps it current. |
 | [handoff.py](handoff.py) | Testers: the form, the request under a deploy, and the answer. |
+| [promote.py](promote.py) | "Raise master PR": which branch and PR go with a UAT PR, and linking their cards. |
 | [releases.py](releases.py) | The list behind `/track` on its own: releases waiting for approval or not Live. |
 | [rollouts.py](rollouts.py) | When the services on UAT have switched over, from Flux's messages. |
 | [api/index.py](api/index.py) | HTTP entry point: Slack's events, the dashboard, `/debug` and `/cron/leaderboard`. |

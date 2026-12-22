@@ -362,6 +362,22 @@ def test_a_tester_answers_after_the_card_stopped_updating(cards_on, monkeypatch)
     assert saved["asked"]["uat"]["works"] is True
 
 
+def test_the_two_prs_of_a_change_are_linked_through_the_store(cards_on):
+    cards = cards_on.cards
+    for number, head, base in ((7, "widgets-uat", "uat"), (8, "widgets", "master")):
+        p = {**CARD_P, "api_head": head, "head_branch": head, "base_branch": base}
+        assert bot._post_card(cards_on.slack, "C1", p, "created", {**CARD_PR, "number": number}, "1.1")
+    cards._cards.clear()
+    kv.pg("UPDATE {s}.pr_cards SET active = false")
+    first = cards.load("acme", "Widgets", 7)
+    assert first["next"]["number"] == 8 and first["thread"] == "1.1"
+    assert not cards._cards                                       # a card that stopped updating stays stopped
+    assert {s["number"] for s in cards.recent("Acme", "widgets")} == {7, 8}
+    kv.pg("UPDATE {s}.pr_cards SET updated_at = now() - interval '15 days' WHERE pr = 7")
+    assert {s["number"] for s in cards.recent("acme", "widgets")} == {8} and cards.recent("acme", "gadgets") == []
+    assert cards.load("acme", "gadgets", 7) is None
+
+
 def test_unfollow_removes_one_watcher():
     bot.kv_add_watchers("acme", "widgets", 7, {"U1": "", "U2": "note"})
     assert kv.hdel(bot._kv_watch_key("acme", "widgets", 7), "U1") == 1

@@ -145,7 +145,7 @@ def test_a_tester_added_after_the_deploy_is_asked_right_away(slack, store, forms
     s = put(slack)
     deployed_on_uat(slack, monkeypatch)
     assert len(slack.posts) == 1                                 # no followers, no testers: nobody to tag
-    assert buttons(slack.edits[-1]) == ["Add tester", "Open in GitHub"]
+    assert buttons(slack.edits[-1]) == ["Add tester", "Raise master PR", "Open in GitHub"]
     with_finished_card(monkeypatch, s)
     add_tester(slack, forms, note="sign-in")
     asked = slack.posts[-1]

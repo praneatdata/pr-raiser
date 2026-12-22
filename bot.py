@@ -33,6 +33,7 @@ import cards
 import events
 import handoff
 import kv
+import promote
 import releases
 from approvers import APPROVERS
 from repo_tokens import TOKEN_ENV_VARS
@@ -665,7 +666,10 @@ def _post_card(client, channel, p, status, pr, thread_ts=None):
         note = "This PR was already open."
     else:
         return False
-    return cards.post(client, channel, p, pr, _pr_result_text(status, pr), thread_ts, note)
+    if not cards.post(client, channel, p, pr, _pr_result_text(status, pr), thread_ts, note):
+        return False
+    promote.pair(p, pr)
+    return True
 
 
 def _reply_text(client, p, status, result):
@@ -1123,7 +1127,7 @@ def _input_block(block_id, label, placeholder=None, multiline=False, optional=Fa
 REPO_SELECT_ACTION = "repo_select"
 
 
-def _repo_block():
+def _repo_block(initial=None):
     """One field: an external_select that type-ahead-searches org repos AND accepts
     any 'owner/repo' the user types (the options handler offers it verbatim), so
     repos outside the org still work."""
@@ -1131,6 +1135,8 @@ def _repo_block():
             "label": {"type": "plain_text", "text": "Repo"},
             "element": {"type": "external_select", "action_id": REPO_SELECT_ACTION,
                         "min_query_length": 0,
+                        **({"initial_option": {"text": {"type": "plain_text", "text": initial}, "value": initial}}
+                           if initial else {}),
                         "placeholder": {"type": "plain_text",
                                         "text": "Pick a repo, or type owner/repo"}}}
 
@@ -1154,24 +1160,29 @@ def handle_repo_options(ack, payload):
     ack(options=opts[:100])
 
 
-def build_pr_modal(channel_id=""):
+def build_pr_modal(channel_id="", fill=None):
     """The guided PR form opened by a bare `/pr`. channel_id is stashed so the
-    submission handler knows where to post the result."""
+    submission handler knows where to post the result.
+
+    `fill` has values to start with, by field, a `hint` to show on top, and `meta`:
+    {"channel", "thread", "from"}, the last being the UAT PR it follows up (promote.py)."""
+    fill = fill or {}
     approver = {"type": "multi_users_select", "action_id": "v",
                 "placeholder": {"type": "plain_text", "text": "Pick teammates (optional)"}}
     return {
         "type": "modal",
         "callback_id": "pr_modal",
-        "private_metadata": channel_id or "",
+        "private_metadata": json.dumps(fill["meta"]) if fill else channel_id or "",
         "title": {"type": "plain_text", "text": "Open a PR"},
         "submit": {"type": "plain_text", "text": "Open PR"},
         "close": {"type": "plain_text", "text": "Cancel"},
         "blocks": [
-            _repo_block(),
-            _input_block("base", "Base branch", "main"),
-            _input_block("head", "Head branch", "my-feature  or  forkowner:branch"),
-            _input_block("title", "Title (optional)", optional=True),
-            _input_block("body", "Body (optional)", multiline=True, optional=True),
+            *([{"type": "section", "text": {"type": "mrkdwn", "text": fill["hint"]}}] if fill else []),
+            _repo_block(fill.get("repo")),
+            _input_block("base", "Base branch", "main", initial_value=fill.get("base")),
+            _input_block("head", "Head branch", "my-feature  or  forkowner:branch", initial_value=fill.get("head")),
+            _input_block("title", "Title (optional)", optional=True, initial_value=fill.get("title")),
+            _input_block("body", "Body (optional)", multiline=True, optional=True, initial_value=fill.get("body")),
             {"type": "input", "block_id": "approvers", "optional": True,
              "label": {"type": "plain_text", "text": "Request approval from"},
              "element": approver},
@@ -1188,15 +1199,15 @@ def _modal_value(state, block, key="value"):
     return inner.get(key)
 
 
-def _post_modal_result(client, channel, requester, text, logger=None):
+def _post_modal_result(client, channel, requester, text, logger=None, thread_ts=None):
     """Post the result to the channel the form was opened from, else DM the requester."""
     if client is None:
         return
-    for target in (channel, requester):
+    for target, thread in ((channel, thread_ts), (requester, None)):
         if not target:
             continue
         try:
-            client.chat_postMessage(channel=target, text=text)
+            client.chat_postMessage(channel=target, text=text, thread_ts=thread)
             return
         except Exception as e:
             (logger or log).warning("modal result to %s failed: %s", target, e)
@@ -1223,8 +1234,10 @@ def handle_pr_modal_submission(ack, body, view, client=None, context=None, logge
         p["body"] = body_text
 
     requester = body["user"]["id"]
-    channel = view.get("private_metadata") or ""
-    p["requester"] = requester
+    meta = view.get("private_metadata") or ""
+    meta = json.loads(meta) if meta.startswith("{") else {"channel": meta}
+    channel, thread_ts = meta["channel"], meta.get("thread")
+    p["requester"], p["from"] = requester, meta.get("from")
 
     bot_id = (context or {}).get("bot_user_id")
     approvers = [a for a in (_modal_value(state, "approvers", "selected_users") or [])
@@ -1238,11 +1251,14 @@ def handle_pr_modal_submission(ack, body, view, client=None, context=None, logge
     try:
         status, result = create_pr(p)
     except requests.RequestException as e:
-        _post_modal_result(client, channel, requester, f":x: GitHub request failed: {e}", logger)
+        _post_modal_result(client, channel, requester, f":x: GitHub request failed: {e}", logger, thread_ts)
         return
 
-    if not any(_post_card(client, target, p, status, result) for target in (channel, requester)):
-        _post_modal_result(client, channel, requester, _reply_text(client, p, status, result), logger)
+    if not any(_post_card(client, target, p, status, result, thread)
+               for target, thread in ((channel, thread_ts), (requester, None))):
+        _post_modal_result(client, channel, requester, _reply_text(client, p, status, result), logger, thread_ts)
+    if p["from"] and status != "error":
+        promote.carry_over(p["from"], p, result)
 
     if status == "created" and approvers and client is not None:
         dm_approvers(client, approvers, result, requester=requester, logger=logger)
@@ -1407,4 +1423,5 @@ def build_app(process_before_response=False, token_verification=True):
     app.action(cards.UNFOLLOW_ACTION)(handle_unfollow)
     app.action(cards.OPEN_ACTION)(lambda ack: ack())   # a link button reports its clicks too
     handoff.register(app, kv_get_watchers)
+    promote.register(app, gh_headers, build_pr_modal, kv_get_watchers, kv_add_watchers)
     return app

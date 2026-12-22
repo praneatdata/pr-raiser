@@ -35,7 +35,7 @@ def _key(ref):
     return f"prtest:{ref.lower()}"
 
 
-def _split(ref):
+def split(ref):
     """("acme", "widgets", 7) of "acme/widgets#7"."""
     path, number = ref.rsplit("#", 1)
     return (*path.split("/", 1), int(number))
@@ -61,7 +61,7 @@ def set_testers(ref, who, by, note):
     kv.hset_many(key, {"who": " ".join(who), "by": by, "note": note})
     kv.expire(key, KEEP)
     if who:
-        kv.hset(f"prtesters:{by}", _split(ref)[1].lower(), " ".join(who))
+        kv.hset(f"prtesters:{by}", split(ref)[1].lower(), " ".join(who))
 
 
 # --- asking, and the answer -----------------------------------------------------------
@@ -110,21 +110,24 @@ def _answer(client, user, ref, env, works, why=""):
         kv.hset(_key(ref), env, json.dumps(a))
     for m in a["messages"]:
         client.chat_update(channel=a["channel"], ts=m["ts"], text=m["text"], blocks=blocks(m["text"], ref, env, a))
-    owner, repo, number = _split(ref)
-    cards.amend(owner, repo, number, lambda s: s.setdefault("test", {}).update(
+    owner, repo, number = split(ref)
+    s = cards.amend(owner, repo, number, lambda s: s.setdefault("test", {}).update(
         {env: {"works": works, "by": user["id"], "why": why}}))
     tell = [u for u in dict.fromkeys([*_followers(owner, repo, number), get(ref)["by"]]) if u and u != user["id"]]
     if tell:
         # The name, not a mention: whoever clicked needn't be told.
         says = f"{'works' if works else 'is broken'} on {cards.ENV_LABELS[env]}, says {cards.esc(user.get('name'))}."
         link = f"<https://github.com/{owner}/{repo}/pull/{number}|#{number}>"
-        client.chat_postMessage(channel=a["channel"], thread_ts=a["messages"][-1]["ts"], unfurl_links=False,
-                                text=f"{_tags(tell)} PR {link} {says}{_quote(why)}")
+        text = f"{_tags(tell)} PR {link} {says}{_quote(why)}"
+        onward = s and works and env == "uat" and cards.raise_button(s)
+        client.chat_postMessage(channel=a["channel"], thread_ts=a["messages"][-1]["ts"], unfurl_links=False, text=text,
+                                **({"blocks": [{"type": "section", "text": {"type": "mrkdwn", "text": text}},
+                                               {"type": "actions", "elements": [onward]}]} if onward else {}))
 
 
 # --- the buttons and forms ------------------------------------------------------------
 
-def _try(client, place, user, what, do):
+def attempt(client, place, user, what, do):
     """Run `do`, and tell the person who clicked when it didn't work."""
     try:
         return do()
@@ -133,7 +136,7 @@ def _try(client, place, user, what, do):
         cards.whisper(client, place, user, ":x: That didn't work. Try again in a minute.")
 
 
-def _place(body):
+def place(body):
     """Where a click happened, for an answer only that person sees."""
     return {"channel": (body.get("container") or {}).get("channel_id"),
             "thread_ts": (body.get("message") or {}).get("thread_ts")}
@@ -166,19 +169,19 @@ def handle_add_tester(ack, body, action, client):
     now, last = {"who": [], "note": ""}, ""
     try:
         now = get(ref)
-        last = "" if now["who"] else kv.hget(f"prtesters:{user}", _split(ref)[1].lower()) or ""
+        last = "" if now["who"] else kv.hget(f"prtesters:{user}", split(ref)[1].lower()) or ""
     except (requests.RequestException, RuntimeError) as e:
         log.info("testers of %s not read: %s", ref, e)
     who = now["who"] or last.split()
-    owner, repo, number = _split(ref)
+    owner, repo, number = split(ref)
     pick = {"type": "input", "block_id": "who", "optional": bool(now["who"]), "label": _plain("Who tests it?"),
             "element": {"type": "multi_users_select", "action_id": "v", "max_selected_items": 5,
                         "placeholder": _plain("Pick teammates"), **({"initial_users": who} if who else {})}}
     say = (f"<https://github.com/{owner}/{repo}/pull/{number}|PR #{number}> in `{repo}`. Each time it is deployed, "
            "I'll tag them in #code-builds and they answer with *Works* or *Broken*. They need to be in that channel.")
-    _try(client, _place(body), user, f"tester form for {ref}", lambda: client.views_open(
+    attempt(client, place(body), user, f"tester form for {ref}", lambda: client.views_open(
         trigger_id=body["trigger_id"], view=_form(
-            TESTER_FORM, "Who tests this PR?", "Save", {"ref": ref, **_place(body)},
+            TESTER_FORM, "Who tests this PR?", "Save", {"ref": ref, **place(body)},
             {"type": "section", "text": {"type": "mrkdwn", "text": say}}, pick,
             _text_field("What should they look at?", "Which client, page or case", now["note"]))))
 
@@ -193,7 +196,7 @@ def handle_tester_form(ack, body, view, client):
     def save():
         before = get(ref)
         set_testers(ref, who, user, note)
-        s = cards.amend(*_split(ref), lambda s: s.setdefault("test", {}).update(who=who))
+        s = cards.amend(*split(ref), lambda s: s.setdefault("test", {}).update(who=who))
         at = s and cards.deployed(s)
         if not at:
             return
@@ -206,13 +209,13 @@ def handle_tester_form(ack, body, view, client):
             sent = client.chat_postMessage(channel=channel, thread_ts=thread, text=text, unfurl_links=False,
                                            blocks=blocks(text, ref, env))
             asked(ref, env, new, sent, text, old)
-    _try(client, meta, user, f"testers of {ref}", save)
+    attempt(client, meta, user, f"testers of {ref}", save)
 
 
 def handle_works(ack, body, action, client):
     ack()
     ref, env = action["value"].split(" ")
-    _try(client, _place(body), body["user"]["id"], f"answer for {ref}",
+    attempt(client, place(body), body["user"]["id"], f"answer for {ref}",
          lambda: _answer(client, body["user"], ref, env, True))
 
 
@@ -220,16 +223,16 @@ def handle_broken(ack, body, action, client):
     """Ask what is broken before passing it on."""
     ack()
     ref, env = action["value"].split(" ")
-    _try(client, _place(body), body["user"]["id"], f"broken form for {ref}", lambda: client.views_open(
+    attempt(client, place(body), body["user"]["id"], f"broken form for {ref}", lambda: client.views_open(
         trigger_id=body["trigger_id"], view=_form(
-            BROKEN_FORM, f"Broken on {cards.ENV_LABELS[env]}", "Send", {"ref": ref, "env": env, **_place(body)},
+            BROKEN_FORM, f"Broken on {cards.ENV_LABELS[env]}", "Send", {"ref": ref, "env": env, **place(body)},
             _text_field("What's broken?", "What you did, and what happened instead"))))
 
 
 def handle_broken_form(ack, body, view, client):
     ack()
     meta = json.loads(view["private_metadata"])
-    _try(client, meta, body["user"]["id"], f"answer for {meta['ref']}", lambda: _answer(
+    attempt(client, meta, body["user"]["id"], f"answer for {meta['ref']}", lambda: _answer(
         client, body["user"], meta["ref"], meta["env"], False, _field(view, "text", "value").strip()))
 
 

@@ -67,10 +67,7 @@ def pull_requests(commits):
                 "(first: 5) { nodes { number title url mergeCommit { oid } } } } } }"
                 % (i, *map(json.dumps, repo.split("/")), json.dumps(sha)) for i, (repo, sha) in enumerate(batch))
             try:
-                r = requests.post(f"{cards.GITHUB_API}/graphql", headers=headers,
-                                  json={"query": "query { %s }" % query}, timeout=20)
-                r.raise_for_status()
-                data = r.json().get("data") or {}
+                data = cards.graphql(headers, "query { %s }" % query)
             except (requests.RequestException, ValueError) as e:
                 log.warning("releases: PRs not looked up: %s", e)
                 continue
