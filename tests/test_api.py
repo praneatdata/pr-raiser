@@ -1,8 +1,5 @@
-"""Tests for the Vercel HTTP entry point in api/index.py.
-
-Focus: routing survives Vercel's rewrite path behavior (original path OR the
-rewrite destination with the original appended), and Slack retries are deduped.
-The Slack handler is mocked, so no real signature verification runs here.
+"""The HTTP entry point (api/index.py): routes go by the path's suffix, and Slack
+retries are deduped. The Slack handler is mocked, so no signature is checked here.
 """
 from unittest.mock import patch
 

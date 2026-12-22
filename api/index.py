@@ -1,14 +1,9 @@
 """
-HTTP Events API entry point — Vercel serverless function.
+HTTP entry point: Slack's events, the public dashboard, /debug and /cron/*. gunicorn serves `app`.
 
-vercel.json rewrites every path to /api/index/<original-path>, so this one
-function serves all routes. Vercel's platform may deliver the WSGI PATH_INFO
-as the original path ('/slack/events') or as the rewrite destination with the
-original appended ('/api/index/slack/events'); we route on the path *suffix*
-so it works either way.
+Routes go by the path's *suffix*, so anything in front of it is fine.
 
-Requires SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET and GITHUB_TOKEN set in the
-Vercel project's environment variables.
+Requires SLACK_BOT_TOKEN, SLACK_SIGNING_SECRET and GITHUB_TOKEN.
 """
 import logging
 import os
@@ -24,29 +19,26 @@ log = logging.getLogger("pr-raiser")
 app = Flask(__name__)
 
 # Initialize guarded, so a misconfiguration (missing env var, import problem)
-# surfaces as a readable error instead of an opaque FUNCTION_INVOCATION_FAILED.
+# surfaces as a readable error.
 _init_error = None
 try:
-    # NB: must not be named `handler` — Vercel's Python runtime treats a
-    # module-level `handler` as a BaseHTTPRequestHandler class.
     from slack_bolt.adapter.flask import SlackRequestHandler
 
     import cards
     from bot import build_app, start_cards, start_discovery_refresher
 
-    # Serverless (Vercel) must finish the work before replying, or the process is
-    # frozen mid-way. A long-lived server sets PR_RAISER_ACK_FIRST=1: Slack gets its
-    # reply as soon as a handler calls ack(), within its 3 s deadline, and the work
-    # carries on in Bolt's thread pool.
+    # The server sets PR_RAISER_ACK_FIRST=1: Slack gets its reply as soon as a handler
+    # calls ack(), within its 3 s deadline, and the work carries on in Bolt's thread pool.
+    # Without it, as in the tests, the work is done before the reply.
     ack_first = os.environ.get("PR_RAISER_ACK_FIRST") == "1"
     bolt_app = build_app(process_before_response=not ack_first, token_verification=False)
     slack_request_handler = SlackRequestHandler(bolt_app)
-    # Long-lived server only: comma-separated orgs whose repo/token discovery is
+    # Comma-separated orgs whose repo/token discovery is
     # listed at startup and kept fresh, so no request waits for it.
     _warm = [o.strip() for o in os.environ.get("PR_RAISER_WARM_ORGS", "").split(",") if o.strip()]
     if _warm:
         start_discovery_refresher(_warm)
-    if ack_first:   # long-lived server only: live PR cards need their background thread
+    if ack_first:   # live PR cards need their background thread
         start_cards(bolt_app.client)
     import dashboard
 except Exception:
@@ -67,10 +59,10 @@ def _debug_payload(observed_path):
     payload = {
         "commit": os.environ.get("VERCEL_GIT_COMMIT_SHA", "unknown")[:7],
         "python": sys.version.split()[0],
-        "observed_path": observed_path,  # what Vercel actually handed Flask
+        "observed_path": observed_path,
         "env": {name: bool(os.environ.get(name)) for name in sorted(required)},
         "kv_configured": kv.kv_available(),  # /track uses the KV store when True
-        "kv_backend": kv.backend(),          # postgres | upstash | None
+        "kv_backend": kv.backend(),          # postgres, or None
         "init_ok": _init_error is None,
         "init_error": _init_error,
     }
@@ -117,7 +109,7 @@ def _token_health(names):
 
 
 def _run_leaderboard_cron():
-    """Post last month's leaderboard (Vercel Cron hits this on the 1st).
+    """Post last month's leaderboard (the server's timer calls this on the 1st).
 
     Guarded two ways: CRON_SECRET must match when it's set, and the post itself
     is idempotent per month, so an unauthenticated hit or a platform retry can
@@ -152,7 +144,7 @@ def route(subpath):
         if _init_error:
             return {"error": "app failed to initialize; see GET /"}, 500
         # Slack retries an event when our first response misses its 3s ack
-        # deadline (common on serverless cold starts). That first invocation
+        # deadline. That first invocation
         # still runs to completion and posts the reply, so ack retried event
         # deliveries without reprocessing — otherwise every slow cold start
         # posts a duplicate. Never skip url_verification (a setup handshake).

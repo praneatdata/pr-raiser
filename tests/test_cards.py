@@ -986,8 +986,9 @@ def test_follow_and_stop_following(slack, monkeypatch):
     assert store == {} and respond.call_args.kwargs["replace_original"] is True
 
 
-def test_follow_says_when_it_did_not_work(slack):
-    slack.fail = "user_not_in_channel"                      # and no store configured in tests
+def test_follow_says_when_it_did_not_work(slack, monkeypatch):
+    slack.fail = "user_not_in_channel"
+    monkeypatch.setattr(bot.kv, "hset", MagicMock(side_effect=bot.kv.KVError("the store is down")))
     respond = click("pr_follow", bot.handle_follow, slack, client=slack)
     assert "couldn't save" in respond.call_args.kwargs["text"]
     assert len(respond.call_args.kwargs["blocks"]) == 1     # no "Stop following"

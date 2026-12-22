@@ -277,7 +277,7 @@
         detail: `${h.github.tokens_ok} of ${plural(h.github.tokens, "token", "tokens")} valid, ${plural(h.github.repos_visible, "repo", "repos")} visible` },
       { name: "Database", state: store === "postgres" && h.bot.db_ms != null ? "ok" : store ? "ok" : "degraded",
         detail: store === "postgres" ? (h.bot.db_ms != null ? `Postgres, ${h.bot.db_ms} ms round trip` : "Postgres")
-          : store === "upstash" ? "Upstash" : "No store configured" },
+          : "No store configured" },
       { name: "Monthly leaderboard post", state: "ok",
         detail: `${h.leaderboard.last_posted ? `Last posted for ${monthLong(h.leaderboard.last_posted)}, next` : "Next"} on ${istDay.format(Date.parse(h.leaderboard.next_run))}` },
     ];

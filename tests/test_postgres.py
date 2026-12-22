@@ -1,5 +1,4 @@
-"""The Postgres store (kv.py), pipeline events, the Upstash -> Postgres migration
-and the dashboard payload, against a real Postgres.
+"""The store (kv.py), pipeline events and the dashboard payload, against a real Postgres.
 
 Set TEST_DATABASE_URL (CI runs a postgres service); each test gets its own
 throwaway schema. Skipped otherwise.
@@ -19,7 +18,6 @@ import bot
 import dashboard
 import events
 import kv
-import kv_migrate
 
 TEST_DB = os.environ.get("TEST_DATABASE_URL")
 pytestmark = pytest.mark.skipif(not TEST_DB, reason="set TEST_DATABASE_URL to run the Postgres tests")
@@ -118,63 +116,6 @@ def test_events_are_recorded_once():
     assert events.stage_reached("vmockinc", "repo", 7, "deployed-uat") is True
     assert events.stage_reached("vmockinc", "repo", 7, "deployed-uat") is False
     assert kv.pg("SELECT count(*) FROM {s}.pr_events", fetch="one")[0] == 2
-
-
-# --- migration ------------------------------------------------------------------------
-
-class FakeUpstash:
-    def __init__(self, data, ttls=None):
-        self.data, self.ttls = data, ttls or {}
-
-    def __call__(self, cmd, timeout=10):
-        op, args = cmd[0], cmd[1:]
-        if op == "SCAN":
-            return ["0", list(self.data)]
-        key = args[0]
-        val = self.data.get(key)
-        if op == "TYPE":
-            return "hash" if isinstance(val, dict) else "set" if isinstance(val, set) else "none"
-        if op == "TTL":
-            return self.ttls.get(key, -1)
-        if op == "HGETALL":
-            return [x for kv_ in val.items() for x in kv_]
-        if op == "SMEMBERS":
-            return sorted(val)
-        raise AssertionError(op)
-
-
-def test_migration_merges_and_runs_once(monkeypatch, capsys):
-    monkeypatch.setenv("KV_REST_API_URL", "https://example.invalid")
-    monkeypatch.setenv("KV_REST_API_TOKEN", "t")
-    # Written to Postgres after the switch, before the migration ran.
-    kv.hincrby("prlb:total", "U1", 2)
-    kv.hset("prwatch:a/b#1", "U1", "")
-    kv.sadd("prlb:posted", "prlb:2026-12")
-    monkeypatch.setattr(kv, "_command", FakeUpstash({
-        "prlb:total": {"U1": "5", "U2": "3"},
-        "prlb:2026-11": {"U1": "1"},
-        "prlb:calls": {"cron_count": "4", "last_cron_at": "2026-11-01T09:30:00+05:30"},
-        "prwatch:a/b#1": {"U1": "run the SSO check", "U3": ""},
-        "prnotif:a/b#1": {"deployed-uat"},
-        "prlb:posted": {"prlb:2026-10", "prlb:2026-11"},
-        "tt:session:abc": {"another": "app"},            # shares the Upstash db: never copied
-    }, ttls={"prnotif:a/b#1": 3600}))
-    monkeypatch.setattr(kv_migrate, "_pipeline", lambda cmds: [kv._command(c) for c in cmds])
-
-    assert kv_migrate.main(["--dry-run"]) == 0
-    assert kv.hget("prlb:total", "U2") is None           # dry run wrote nothing
-
-    assert kv_migrate.main([]) == 0
-    assert kv.hgetall("prlb:total") == {"U1": "7", "U2": "3"}             # counters added
-    assert kv.hget("prlb:calls", "cron_count") == "4"
-    assert kv.hgetall("prwatch:a/b#1") == {"U1": "run the SSO check", "U3": ""}  # note replaces ""
-    assert kv.smembers("prnotif:a/b#1") == ["deployed-uat"]
-    assert sorted(kv.smembers("prlb:posted")) == ["prlb:2026-10", "prlb:2026-11", "prlb:2026-12"]
-    assert kv.pg("SELECT count(*) FROM {s}.kv_expiry WHERE key = 'prnotif:a/b#1'", fetch="one")[0] == 1
-
-    assert kv.hgetall("tt:session:abc") == {}
-    assert kv_migrate.main([]) == 1                      # never adds the counters twice
-    assert kv.hget("prlb:total", "U1") == "7"
 
 
 # --- dashboard ------------------------------------------------------------------------

@@ -3,20 +3,17 @@ Monthly PR leaderboard, posted to Slack on the 1st.
 
 Counts live in the KV store, incremented by bot.record_pr_raised() whenever a
 PR is opened — so this needs no history scan and stays fast however busy the
-channel gets (an all-time scan grows every month and would eventually blow the
-serverless timeout).
+channel gets.
 
 Keys (see bot.lb_month_key / bot.LB_TOTAL_KEY):
   prlb:YYYY-MM  hash  slack_uid -> PRs opened that month
   prlb:total    hash  slack_uid -> PRs opened all time
   prlb:posted   set   month keys already announced (so a retry can't double-post)
 
-The cron fires once, on the 1st (0 4 1 * *). Note that gives Vercel exactly one
-attempt per month: it silently skipped the invocation on 1 September 2026
-(registered and enabled, no request logged), and a skipped month is not
-recovered on its own — the next run reports *its* previous month. If a month is
-missed, announce it with the Run button on the project's Cron Jobs page, or a
-GET to /cron/leaderboard; the per-month claim keeps it to a single post.
+The server's timer calls /cron/leaderboard once, on the 1st. A skipped month is not
+recovered on its own: the next run reports *its* previous month. If a month is missed,
+run `pr-raiser-deploy leaderboard` on the server; the per-month claim keeps it to a
+single post.
 """
 import os
 from datetime import datetime
@@ -26,10 +23,7 @@ import kv
 
 CHANNEL = os.environ.get("LEADERBOARD_CHANNEL", "C0BHZSMFZB4")
 POSTED_KEY = "prlb:posted"
-# Who last called the cron endpoint. Vercel skipped the 1 September invocation
-# and the only evidence was its log UI, which is awkward to query after the
-# fact and can't tell a real invocation from a manual curl. Recording each hit
-# means one request answers "did Vercel actually call it?".
+# Who last called the cron endpoint, so one request answers "did the timer fire?".
 CALLS_KEY = "prlb:calls"
 MEDALS = (":first_place_medal:", ":second_place_medal:", ":third_place_medal:")
 
@@ -63,11 +57,11 @@ BASELINE_MONTHS = {
 
 
 def record_invocation(user_agent, authorized=True, now=None):
-    """Note that the cron endpoint was called. Vercel's scheduler identifies
-    itself as "vercel-cron/…", so its invocations are counted apart from manual
-    ones. Never raises — diagnostics must not break the run they measure."""
+    """Note that the cron endpoint was called. The server's timer calls itself
+    "….timer", so its calls are counted apart from manual ones. Never raises —
+    diagnostics must not break the run they measure."""
     ua = (user_agent or "unknown")[:120]
-    kind = "cron" if "vercel-cron" in ua.lower() else "other"
+    kind = "cron" if ua.endswith(".timer") else "other"
     stamp = (now or datetime.now(bot.IST)).isoformat(timespec="seconds")
     fields = {f"last_{kind}_at": stamp, f"last_{kind}_ua": ua}
     if not authorized:

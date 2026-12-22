@@ -2,8 +2,8 @@
 PR Raiser — shared bot logic, host-agnostic.
 
 Entry points:
-  app.py       — Socket Mode (local dev / Docker), no public URL needed.
-  api/index.py — HTTP Events API (Vercel serverless).
+  socket_mode.py — Socket Mode (local dev / Docker), no public URL needed.
+  api/index.py   — HTTP Events API (the server).
 """
 import base64
 import json
@@ -151,10 +151,9 @@ def _discover_org(owner, max_age=None):
 
 
 def start_discovery_refresher(owners, every=1200):
-    """Keep org discovery warm in a long-lived process (the self-hosted server;
-    not Vercel, which freezes between requests): list each owner now, then again
-    every `every` seconds, so no Slack request waits for a listing and new repos
-    appear without a restart."""
+    """Keep org discovery warm: list each owner now, then again every `every`
+    seconds, so no Slack request waits for a listing and new repos appear without
+    a restart."""
     def loop():
         while True:
             for owner in owners:
@@ -273,8 +272,7 @@ def kv_add_watchers(owner, repo, number, watchers):
 
     Deliberately avoids an upfront HGETALL: HSETNX already reports whether the
     field was absent, which is all the no-note case needs, so the common /track
-    costs one round trip instead of two. That matters because the whole listener
-    runs before the HTTP ack on serverless, inside Slack's 3s command deadline."""
+    costs one round trip instead of two."""
     key = _kv_watch_key(owner, repo, number)
     written = []
     for uid, note in watchers.items():
@@ -328,7 +326,7 @@ def kv_add_notified(owner, repo, number, slugs):
 
 # Leaderboard tallies. The team is in India, so months are bucketed in IST — a
 # PR raised late on the 31st belongs to that month, not the next one. A fixed
-# offset avoids depending on tzdata being present in the serverless image.
+# offset avoids depending on tzdata being present in the image.
 IST = timezone(timedelta(hours=5, minutes=30))
 LB_TOTAL_KEY = "prlb:total"
 
@@ -1415,9 +1413,8 @@ def handle_unfollow(ack, body, action, respond):
 def build_app(process_before_response=False, token_verification=True):
     """Build a Bolt App wired with the message listener.
 
-    process_before_response=True is required on serverless hosts (Vercel):
-    listeners must finish before the HTTP response is returned, because the
-    process is frozen/killed right after responding.
+    process_before_response=True finishes a listener's work before the HTTP
+    response. The server runs without it: Slack hears back at ack().
     """
     # The corporate TLS proxy (VMock CA) re-signs certificates without the
     # Authority Key Identifier extension, which Python 3.13+'s strict

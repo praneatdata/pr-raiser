@@ -4,7 +4,7 @@ Repo → GitHub token OVERRIDES.
 Usually you don't need an entry here: bot.token_env_names() picks up GITHUB_TOKEN
 and every GITHUB_TOKEN_* env var, lists the org with each, and remembers which
 token can see which repo (bot._discover_org). Granting access to more repos is
-therefore just setting another GITHUB_TOKEN_* env var in Vercel and redeploying.
+therefore just adding another token as a GH_TOKEN_* secret of this repo and deploying.
 
 Add an entry only to force a specific token for a repo — e.g. when several tokens
 can see it and you want a particular account to author the PR. Keys are
@@ -12,8 +12,8 @@ can see it and you want a particular account to author the PR. Keys are
 entry beats the wildcard, and both beat discovery. Values are ENV VAR NAMES (not
 tokens! — this repo was public), holding a token of an account with that access.
 
-After adding an entry, set the env var in Vercel (and .env for local use) and
-redeploy — env changes don't apply to existing deployments.
+After adding an entry, add the token as this repo's secret GH_TOKEN_… (GITHUB_TOKEN_…
+in .env for local use) and run the deploy workflow again.
 """
 TOKEN_ENV_VARS = {
     "vmockinc/jobs-curation": "GITHUB_TOKEN_SAGNIK",

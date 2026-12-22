@@ -34,9 +34,7 @@ def _no_org_discovery(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     # Never reach a real store from a developer's .env: tests opt in to Postgres
     # through TEST_DATABASE_URL (tests/test_postgres.py).
-    for name in ("DATABASE_URL", "PR_RAISER_STORE", "PR_RAISER_DB_SCHEMA",
-                 "KV_REST_API_URL", "KV_REST_API_TOKEN",
-                 "UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN"):
+    for name in ("DATABASE_URL", "PR_RAISER_DB_SCHEMA"):
         monkeypatch.delenv(name, raising=False)
     bot._ORG_DISCOVERY.clear()
     yield

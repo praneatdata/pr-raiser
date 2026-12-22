@@ -8,11 +8,10 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 import bot
-import kv
 
 
 class FakeKV:
-    """In-memory stand-in for the Upstash hash+set primitives."""
+    """In-memory stand-in for the store's hashes and sets."""
     def __init__(self):
         self.h, self.s, self.ttl = {}, {}, {}
 
@@ -74,43 +73,6 @@ class FakeResp:
 
     def json(self):
         return self._json
-
-
-# --- kv.py primitives ------------------------------------------------------
-
-def test_kv_available_reads_either_env(monkeypatch):
-    monkeypatch.delenv("KV_REST_API_URL", raising=False)
-    monkeypatch.delenv("UPSTASH_REDIS_REST_URL", raising=False)
-    assert kv.kv_available() is False
-    monkeypatch.setenv("UPSTASH_REDIS_REST_URL", "https://x.upstash.io")
-    monkeypatch.setenv("UPSTASH_REDIS_REST_TOKEN", "tok")
-    assert kv.kv_available() is True
-
-
-def test_kv_command_shape(monkeypatch):
-    monkeypatch.setenv("KV_REST_API_URL", "https://x.upstash.io/")
-    monkeypatch.setenv("KV_REST_API_TOKEN", "tok")
-    resp = MagicMock(); resp.json.return_value = {"result": "OK"}
-    with patch.object(kv.requests, "post", return_value=resp) as post:
-        kv.hset("k", "f", "v")
-    assert post.call_args.kwargs["json"] == ["HSET", "k", "f", "v"]      # trailing slash trimmed
-    assert post.call_args.args[0] == "https://x.upstash.io"
-    assert post.call_args.kwargs["headers"]["Authorization"] == "Bearer tok"
-
-
-def test_kv_hgetall_pairs_flat_array(monkeypatch):
-    monkeypatch.setenv("KV_REST_API_URL", "https://x"); monkeypatch.setenv("KV_REST_API_TOKEN", "t")
-    resp = MagicMock(); resp.json.return_value = {"result": ["U1", "", "U2", "note"]}
-    with patch.object(kv.requests, "post", return_value=resp):
-        assert kv.hgetall("k") == {"U1": "", "U2": "note"}
-
-
-def test_kv_hget_command_shape(monkeypatch):
-    monkeypatch.setenv("KV_REST_API_URL", "https://x"); monkeypatch.setenv("KV_REST_API_TOKEN", "t")
-    resp = MagicMock(); resp.json.return_value = {"result": "note"}
-    with patch.object(kv.requests, "post", return_value=resp) as post:
-        assert kv.hget("k", "U1") == "note"
-    assert post.call_args.kwargs["json"] == ["HGET", "k", "U1"]
 
 
 # --- kv_add_watchers upgrade/no-downgrade ---------------------------------

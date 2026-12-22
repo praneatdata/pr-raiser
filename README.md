@@ -93,7 +93,8 @@ merged or was never raised for Live. It finds every PR of the last two weeks who
 has that name, with or without `-uat` or `-master`, no matter who raised it. Only you see it.
 
 `/track` **on its own** lists what is stuck on the way to Live: releases waiting for
-approval, soonest to expire first, and the ones that didn't get there. Only you see it.
+approval, soonest to expire first, ones whose updates stopped half-way, and the ones that
+didn't get there. Only you see it.
 
 ---
 
@@ -120,7 +121,7 @@ Newest first.
   back. A build that failed before it got to the code says that too.
 - **One-round-trip `/track`** (Aug 2026) — `/track` now does a single KV write
   and no GitHub read at all, so it comfortably beats Slack's 3-second command
-  deadline on a cold serverless start.
+  deadline.
 - **Clearer access errors + token health** — a GitHub 404 on a private repo now
   says the token may be missing access or expired instead of looking like a typo.
   `GET /debug?tokens=1` reports each GitHub token as `ok as <login>` / `INVALID`
@@ -258,7 +259,7 @@ Slack ──▶ /slack/events ──▶ api/index.py (Flask under gunicorn)
 | [rollouts.py](rollouts.py) | When the services on UAT have switched over, from Flux's messages. |
 | [api/index.py](api/index.py) | HTTP entry point: Slack's events, the dashboard, `/debug` and `/cron/leaderboard`. |
 | [socket_mode.py](socket_mode.py) | Socket Mode entry point for local dev / Docker (no public URL needed). |
-| [kv.py](kv.py) | The store: Postgres. The older Upstash client is still behind the same functions. |
+| [kv.py](kv.py) | The store: small hashes and sets in Postgres. |
 | [leaderboard.py](leaderboard.py) | Monthly leaderboard message + idempotent posting. |
 | [repo_tokens.py](repo_tokens.py) | Repo → GitHub token env-var **overrides** (values are env var *names*, never tokens). |
 | [approvers.py](approvers.py) | Repo → Slack member IDs to ping for approval. |
