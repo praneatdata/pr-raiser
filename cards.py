@@ -53,6 +53,9 @@ OK, WAIT, BAD = ":white_check_mark:", ":hourglass_flowing_sand:", ":x:"
 TODO, SKIP, STOP = ":white_circle:", ":heavy_minus_sign:", ":no_entry_sign:"
 
 FOLLOW_ACTION, UNFOLLOW_ACTION, OPEN_ACTION = "pr_follow", "pr_unfollow", "pr_open"
+TESTER_ACTION = "pr_tester"
+
+ENV_LABELS = {"uat": "UAT", "staging": "Staging", "prod": "Live"}
 
 
 # --- build messages -------------------------------------------------------------------
@@ -240,12 +243,12 @@ def _name(s):
     return f"{s['owner']}/{s['repo']}#{s['number']}"
 
 
-def _esc(text):
+def esc(text):
     return str(text or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
 
 def _link(url, text):
-    return f"<{url}|{_esc(text).replace('|', '/')}>" if url and len(url) < 500 else _esc(text)
+    return f"<{url}|{esc(text).replace('|', '/')}>" if url and len(url) < 500 else esc(text)
 
 
 def _when(ts):
@@ -254,9 +257,12 @@ def _when(ts):
     return f"<!date^{int(ts)}^{{date_short_pretty}} at {{time}}|{shown}>"
 
 
+def _join(names):
+    return " and ".join([", ".join(names[:-1]), names[-1]] if len(names) > 1 else names)
+
+
 def _names(logins):
-    logins = [_esc(x) for x in logins]
-    return " and ".join([", ".join(logins[:-1]), logins[-1]] if len(logins) > 1 else logins)
+    return _join([esc(x) for x in logins])
 
 
 def _checks_over(s, now):
@@ -308,11 +314,11 @@ def _approval_row(s):
 
 
 def _merge_row(s, now):
-    gh, base = s["gh"], f"`{_esc(s['base'])}`"
+    gh, base = s["gh"], f"`{esc(s['base'])}`"
     if not gh:
         return TODO, "Merge"
     if gh["state"] == "MERGED":
-        by = f" by {_esc(gh['merged_by'])}" if gh["merged_by"] else ""
+        by = f" by {esc(gh['merged_by'])}" if gh["merged_by"] else ""
         return OK, f"Merged{by} {_when(gh['merged_at'])}"
     if gh["state"] == "CLOSED":
         return STOP, "Closed without merging"
@@ -389,6 +395,30 @@ def _live(s):
     return None
 
 
+def deployed(s):
+    """(env, channel, ts) of the furthest deploy the PR has reached and of the build
+    message that says so, or None."""
+    done, run = _reached(s), _best_run(s)
+    env = "prod" if _live(s) else next((e for e in ("staging", "uat") if _region(done, e)), None)
+    return (env, run["channel"], run["msg"]) if env and run["channel"] else None
+
+
+def _people(uids):
+    return _join([f"<@{u}>" for u in uids])
+
+
+def _test_rows(s, env):
+    """What the testers say about a deploy the PR has reached (handoff.py)."""
+    test, label = s.get("test") or {}, ENV_LABELS[env]
+    answer = test.get(env)
+    if answer:
+        why = " ".join(answer["why"].split())
+        why = f": {esc(why[:150])}{'…' if len(why) > 150 else ''}" if why else ""
+        return [(OK, f"Works on {label}, says <@{answer['by']}>") if answer["works"] else
+                (BAD, f"Broken on {label}, says <@{answer['by']}>{why}")]
+    return [(WAIT, f"Waiting for {_people(test['who'])} to test it on {label}")] if test.get("who") else []
+
+
 def _live_row(s, run, prod, staged_at, now):
     """The Live step of a release that isn't Live yet, or None when there is no such
     step. Production starts with a manual approval, and only one release at a time can
@@ -444,8 +474,11 @@ def _deploy_rows(s, now):
     at = _region(done, first)
     superseded = run["state"] == "SUPERSEDED"
     rows = []
+    live = _live(s)
     if at:
         rows.append((OK, f"Deployed on {label} {_when(at)}"))
+        if not live or first in (s.get("test") or {}):     # once it is Live, that is what's left to test
+            rows += _test_rows(s, first)
     elif first == "staging" and prod and first_result is None:
         pass                                       # this pipeline goes straight to Live
     elif st.get("build") == "fail":
@@ -466,8 +499,9 @@ def _deploy_rows(s, now):
     if first == "uat":
         return rows
 
-    live = _live(s)
-    row = (OK, f"Live {_when(live)}") if live else _live_row(s, run, prod, at, now)
+    if live:
+        return rows + [(OK, f"Live {_when(live)}"), *_test_rows(s, "prod")]
+    row = _live_row(s, run, prod, at, now)
     return rows + [row] if row else rows
 
 
@@ -493,22 +527,28 @@ def render(s, now):
     """(blocks, text): the card, and the same in plain text for notifications."""
     rows = [_checks_row(s, now), _approval_row(s), _merge_row(s, now), *_deploy_rows(s, now)]
     over = finished(s, now)
-    about = f"`{_esc(s['repo'])}`  `{_esc(s['head'])}` into `{_esc(s['base'])}`"
+    about = f"`{esc(s['repo'])}`  `{esc(s['head'])}` into `{esc(s['base'])}`"
     if s["by"]:
         about += f", raised by <@{s['by']}>"
+    testers = (s.get("test") or {}).get("who")
+    if testers:
+        about += f", tester{'s' if len(testers) > 1 else ''} {_people(testers)}"
     if s["note"] and (not s["gh"] or s["gh"]["state"] == "OPEN"):
         about += f"\n{s['note']}"
     if over and (s["gh"]["state"] == "OPEN" or now - (s["gh"]["merged_at"] or now) > DEPLOY_LIMIT):
         about += "\nThis card has stopped updating."
     buttons = [{"type": "button", "action_id": OPEN_ACTION, "url": s["url"],
                 "text": {"type": "plain_text", "text": "Open in GitHub"}}]
+    if not s["gh"] or s["gh"]["state"] != "CLOSED":
+        buttons.insert(0, {"type": "button", "action_id": TESTER_ACTION, "value": _name(s),
+                           "text": {"type": "plain_text", "text": "Change tester" if testers else "Add tester"}})
     if not over:
         buttons.insert(0, {"type": "button", "action_id": FOLLOW_ACTION, "value": _name(s),
                            "text": {"type": "plain_text", "text": "Follow"}})
     lines = "\n".join(f"{icon}  {text}" for icon, text in rows)
     blocks = [
         {"type": "section", "expand": True, "text": {
-            "type": "mrkdwn", "text": f"*{_link(s['url'], 'PR #%s' % s['number'])}*  {_esc(s['title'])}"}},
+            "type": "mrkdwn", "text": f"*{_link(s['url'], 'PR #%s' % s['number'])}*  {esc(s['title'])}"}},
         {"type": "context", "elements": [{"type": "mrkdwn", "text": about}]},
         {"type": "section", "expand": True, "text": {"type": "mrkdwn", "text": lines}},
         {"type": "actions", "elements": buttons},
@@ -591,6 +631,39 @@ def find(owner, repo, number):
     except requests.RequestException:
         return None
     return row[0] if row else None
+
+
+def amend(owner, repo, number, change):
+    """change(state) of a PR's card for something this module can't see happen, and show
+    it, even on a card that has stopped updating. Returns the state, None without a card."""
+    if not enabled():
+        return None
+    key = _key(owner, repo, number)
+    card = _cards.get(key)
+    if not card:
+        row = kv.pg("SELECT state, active FROM {s}.pr_cards WHERE repo = %(r)s AND pr = %(n)s",
+                    {"r": key[0], "n": key[1]}, "one")
+        if not row:
+            return None
+        card = Card(row[0])
+        if row[1]:
+            with _lock:
+                card = _cards.setdefault(key, card)
+    with card.lock:
+        change(card.s)
+        _show(card)
+    return card.s
+
+
+def whisper(client, place, user, text, blocks=None):
+    """Say something only one person sees, next to what they clicked. True if it worked."""
+    try:
+        client.chat_postEphemeral(channel=place["channel"], thread_ts=place.get("thread_ts"), user=user,
+                                  text=text, blocks=blocks)
+        return True
+    except Exception as e:
+        log.info("ephemeral reply failed: %s", e)
+        return False
 
 
 def permalink(client, channel, ts):

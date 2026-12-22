@@ -31,6 +31,7 @@ log = logging.getLogger("pr-raiser")
 
 import cards
 import events
+import handoff
 import kv
 from approvers import APPROVERS
 from repo_tokens import TOKEN_ENV_VARS
@@ -757,7 +758,7 @@ def _build_pr_candidates(event):
     return [(owner, r, sha) for r in _rank_repos(raw.lower(), list_org_repos(owner))[:12]]
 
 
-ENV_LABELS = {"uat": "UAT", "staging": "Staging", "prod": "Live"}
+ENV_LABELS = cards.ENV_LABELS
 # A stage line in a build message: an emoji then a known stage name.
 _STAGE_RE = re.compile(
     r"(:x:|:white_check_mark:|✅|❌)\s*(build|deployto-[a-z]+(?:-[a-z]+)?)\b", re.IGNORECASE)
@@ -836,7 +837,12 @@ def handle_build_notification(event, say, logger=None):
                 for uid, note in kv_get_watchers(owner, repo, number).items():
                     if uid not in watchers or (note and not watchers[uid]):
                         watchers[uid] = note
-            if not watchers:
+            # Whoever tests the PR is asked to once it is deployed (handoff.py).
+            ref = f"{owner}/{repo}#{number}"
+            env = next((s[len("deployed-"):] for _, s in reversed(statuses) if s.startswith("deployed-")), None)
+            hand = handoff.get(ref) if kv_on and env in ENV_LABELS else None
+            testers = hand["who"] if hand and env not in hand["asked"] else []
+            if not watchers and not testers:
                 log.info("build-notif: PR #%s in %s/%s has no watchers",
                          number, owner, repo)
                 return
@@ -855,12 +861,17 @@ def handle_build_notification(event, say, logger=None):
             fresh_slugs = [s for _, s in fresh]
             summary = "  ".join(h for h, _ in fresh)
             mentions = " ".join(f"<@{u}>" for u in watchers)
-            text = f"{mentions} your PR <{pr['html_url']}|#{number}> — {summary}"
+            text = (f"{mentions} your" if watchers else "") + f" PR <{pr['html_url']}|#{number}> — {summary}"
             for uid, note in watchers.items():
                 if note:
                     text += f"\n> <@{uid}>: {note}"
+            text = text.strip()
+            ask = testers and f"deployed-{env}" in fresh_slugs
+            if ask:
+                text += "\n" + handoff.request(testers, pr.get("title"), hand["note"])
             try:
-                say(text=text, thread_ts=event.get("ts"))
+                sent = say(text=text, thread_ts=event.get("ts"),
+                           **({"blocks": handoff.blocks(text, ref, env), "unfurl_links": False} if ask else {}))
             except Exception:
                 if kv_on:  # couldn't tell anyone — let a later message retry
                     kv_release_status(owner, repo, number, fresh_slugs)
@@ -869,6 +880,8 @@ def handle_build_notification(event, say, logger=None):
                 # The claim is already written; bound how long it survives now
                 # that we know whether this PR can deploy any further.
                 kv_expire_notified(owner, repo, number, fresh_slugs)
+                if ask:
+                    handoff.asked(ref, env, testers, sent, text)
             else:
                 mark_pr_notified(owner, repo, pr, body, fresh_slugs)
             return
@@ -1284,12 +1297,9 @@ def handle_track_command(ack, command, respond, context=None, logger=None):
 
 def _whisper(client, body, respond, text, blocks):
     """Answer a click so that only the person who clicked sees it, next to the card."""
-    box = body.get("container") or {}
-    try:
-        client.chat_postEphemeral(channel=box["channel_id"], user=body["user"]["id"], text=text, blocks=blocks,
-                                  thread_ts=(body.get("message") or {}).get("thread_ts"))
-    except Exception as e:
-        log.info("ephemeral reply failed, using the response URL: %s", e)
+    place = {"channel": (body.get("container") or {}).get("channel_id"),
+             "thread_ts": (body.get("message") or {}).get("thread_ts")}
+    if not cards.whisper(client, place, body["user"]["id"], text, blocks):
         respond(text=text, blocks=blocks, response_type="ephemeral", replace_original=False)
 
 
@@ -1361,4 +1371,5 @@ def build_app(process_before_response=False, token_verification=True):
     app.action(cards.FOLLOW_ACTION)(handle_follow)
     app.action(cards.UNFOLLOW_ACTION)(handle_unfollow)
     app.action(cards.OPEN_ACTION)(lambda ack: ack())   # a link button reports its clicks too
+    handoff.register(app, kv_get_watchers)
     return app

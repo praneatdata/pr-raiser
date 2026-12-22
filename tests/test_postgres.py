@@ -337,6 +337,30 @@ def test_a_uat_tag_waits_for_the_services_and_is_sent_once(cards_on, monkeypatch
     assert kv.pg("SELECT stage FROM {s}.pr_events", fetch="all") == [("deployed-uat",)]
 
 
+def test_a_tester_answers_after_the_card_stopped_updating(cards_on, monkeypatch):
+    import handoff
+    cards, slack = cards_on.cards, cards_on.slack
+    monkeypatch.setattr(handoff, "_followers", bot.kv_get_watchers)
+    assert cards.post(slack, "C1", CARD_P, CARD_PR, "Opened")
+    handoff.set_testers("Acme/Widgets#7", ["U2", "U3"], "U1", "sign-in")
+    assert kv.hget("prtesters:U1", "widgets") == "U2 U3"
+    s = cards.amend("Acme", "Widgets", 7, lambda s: s.update(
+        test={"who": ["U2", "U3"]}, noticed=s["changed"],
+        gh=cards.snapshot(open_node(state="MERGED", mergedAt="2026-11-01T10:00:00Z"))))
+    assert s["test"]["who"] == ["U2", "U3"] and cards._cards == {}     # merged long ago: it stopped
+    assert kv.pg("SELECT active FROM {s}.pr_cards", fetch="one") == (False,)
+
+    handoff.asked("Acme/Widgets#7", "uat", ["U2"], {"channel": "CB", "ts": "30.1"}, "please test it")
+    body = {"user": {"id": "U2", "name": "bo"}, "container": {"channel_id": "CB"}, "message": {"thread_ts": "30.0"}}
+    handoff.handle_works(ack=lambda: None, body=body, action={"value": "Acme/Widgets#7 uat"}, client=slack)
+    assert slack.edits[-1]["channel"] == "CB" and slack.edits[-1]["ts"] == "30.1"
+    state, active = kv.pg("SELECT state, active FROM {s}.pr_cards", fetch="one")
+    assert state["test"]["uat"] == {"works": True, "by": "U2", "why": ""} and active is False
+    saved = handoff.get("acme/widgets#7")
+    assert (saved["who"], saved["by"], saved["note"]) == (["U2", "U3"], "U1", "sign-in")
+    assert saved["asked"]["uat"]["works"] is True
+
+
 def test_unfollow_removes_one_watcher():
     bot.kv_add_watchers("acme", "widgets", 7, {"U1": "", "U2": "note"})
     assert kv.hdel(bot._kv_watch_key("acme", "widgets", 7), "U1") == 1

@@ -280,8 +280,9 @@ def test_first_card_is_complete_before_github_answers(slack):
     post = slack.posts[0]
     assert post["thread_ts"] == "1.1" and post["text"].startswith(":rocket: Opened PR #7\n")
     assert "Fix &lt;the&gt; thing" in post["blocks"][0]["text"]["text"]
-    follow, link = post["blocks"][3]["elements"]
+    follow, tester, link = post["blocks"][3]["elements"]
     assert (follow["action_id"], follow["value"]) == ("pr_follow", "acme/widgets#7") and link["url"] == PR["html_url"]
+    assert (tester["action_id"], tester["value"]) == ("pr_tester", "acme/widgets#7")
 
 
 def test_no_checks_and_not_ready_until_they_had_time_to_start(slack, monkeypatch):
@@ -331,7 +332,7 @@ def test_uat_from_merge_to_deployed(slack, monkeypatch):
     slack.now += 30
     cards.on_build(build("Source:ok Build:ok DeployTo-uat-us:ok", "SUCCEEDED", ts=MERGED_AT + 9, edited=slack.now))
     assert shown(slack) == ["Checks passed", "Approved by ann", "Merged by ann TIME", "Deployed on UAT TIME"]
-    assert [b["action_id"] for b in slack.edits[-1]["blocks"][3]["elements"]] == ["pr_open"]   # nothing left to follow
+    assert [b["action_id"] for b in slack.edits[-1]["blocks"][3]["elements"]] == ["pr_tester", "pr_open"]   # nothing left to follow
     assert cards._cards == {} and slack.saves[-1] is False
 
 
