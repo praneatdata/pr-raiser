@@ -193,6 +193,7 @@ Newest first.
   moment. A service known from an earlier deploy gets 2 minutes to start, and one that
   never reports back is let go after 30.
 - **Add tester** stays on the card after the deploy; the tester is then asked right away.
+  A PR into a branch that isn't deployed, such as `dev`, has no **Follow** and **Add tester**.
 - A card stops updating once the PR is deployed or closed, 15 days after a merge, or
   after 30 days without a change. Edits don't notify anyone; the tags in #code-builds do.
 - Cards need the Postgres store and a long-lived server (`PR_RAISER_ACK_FIRST=1`, or

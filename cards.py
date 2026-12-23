@@ -470,14 +470,20 @@ def _remind_at(expiry):
     return at
 
 
+def _path(s):
+    """The stages a merge into this PR's base goes through, none for a branch like `dev`."""
+    base = s["base"].lower()
+    return ["UAT"] if base == "uat" else \
+        ["Staging", "Live"] if base in ("master", "main", "prod", "production") else []
+
+
 def _deploy_rows(s, now):
     gh, run = s["gh"], _best_run(s)
     base = s["base"].lower()
     if gh and gh["state"] == "CLOSED":
         return []
     if not run:
-        path = ["UAT"] if base == "uat" else \
-            ["Staging", "Live"] if base in ("master", "main", "prod", "production") else []
+        path = _path(s)
         if not path or not gh or gh["state"] != "MERGED":
             return [(TODO, env) for env in path]
         if now - s["noticed"] > BUILD_GRACE:
@@ -627,10 +633,11 @@ def render(s, now):
                 "text": {"type": "plain_text", "text": "Open in GitHub"}}]
     if raise_button(s):
         buttons.insert(0, raise_button(s))
-    if not s["gh"] or s["gh"]["state"] != "CLOSED":
+    deploys = _path(s) or _best_run(s)             # followers and testers only hear about deploys
+    if deploys and (not s["gh"] or s["gh"]["state"] != "CLOSED"):
         buttons.insert(0, {"type": "button", "action_id": TESTER_ACTION, "value": _name(s),
                            "text": {"type": "plain_text", "text": "Change tester" if testers else "Add tester"}})
-    if not over:
+    if deploys and not over:
         buttons.insert(0, {"type": "button", "action_id": FOLLOW_ACTION, "value": _name(s),
                            "text": {"type": "plain_text", "text": "Follow"}})
     lines = "\n".join(f"{icon}  {text}" for icon, text in rows)

@@ -735,6 +735,21 @@ def test_merged_without_enough_approvals(slack, monkeypatch):
     assert rows(merge(slack, monkeypatch, approved=()))[1] == (cards.SKIP, "No approval")
 
 
+@pytest.mark.parametrize("base,offers", [("uat", ["Follow", "Add tester"]), ("Master", ["Follow", "Add tester"]), ("dev", [])])
+def test_follow_and_tester_only_where_something_is_deployed(slack, monkeypatch, base, offers):
+    """Both are about deploys: on a PR into `dev` they would promise a tag that never comes."""
+    def buttons():
+        return [b["text"]["text"] for b in (slack.edits or slack.posts)[-1]["blocks"][-1]["elements"]]
+    put(slack, base_branch=base)
+    assert buttons() == [*offers, "Open in GitHub"]              # just posted
+    github(monkeypatch, node((check("test"),), ("ann",), baseRefName=base), merged(baseRefName=base))
+    look(slack, T0 + 60)
+    assert buttons() == [*offers, "Open in GitHub"]              # open, checks and approvals known
+    look(slack, MERGED_AT + 5)
+    assert shown(slack)[2].startswith("Merged by ann") and buttons()[-1] == "Open in GitHub"
+    assert buttons()[:len(offers)] == offers and ("Add tester" in buttons()) == bool(offers)
+
+
 @pytest.mark.parametrize("base,says", [("uat", ["No build started for this merge"]), ("docs", [])])
 def test_no_build(slack, monkeypatch, base, says):
     s = merge(slack, monkeypatch, base)
